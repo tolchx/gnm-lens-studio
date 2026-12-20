@@ -61,6 +61,11 @@ SOLVED_EXPR_NAMES = [
     "nose_wrinkler_r",
     "cheek_raiser_l",
     "cheek_raiser_r",
+    "tongue_out",
+    "tongue_left",
+    "tongue_right",
+    "tongue_up",
+    "tongue_down",
 ]
 
 
@@ -164,9 +169,30 @@ class GNMTracker:
         self.K_basis = int(combined.shape[0])
         self.K_dim = self.K_basis + 3
 
-        # Map eye blink channel positions inside solved_expr_indices
+        # Map eye blink, jaw & 5-axis tongue channel positions inside solved_expr_indices
         self._eye_l_pos = int(np.where(self.solved_expr_indices == self.expr_name_to_idx["eyes_closed_l"])[0][0])
         self._eye_r_pos = int(np.where(self.solved_expr_indices == self.expr_name_to_idx["eyes_closed_r"])[0][0])
+        self._jaw_pos = int(np.where(self.solved_expr_indices == self.expr_name_to_idx["jaw_drop"])[0][0])
+        self._tongue_out_pos = int(np.where(self.solved_expr_indices == self.expr_name_to_idx["tongue_out"])[0][0])
+        self._tongue_left_pos = int(np.where(self.solved_expr_indices == self.expr_name_to_idx["tongue_left"])[0][0])
+        self._tongue_right_pos = int(np.where(self.solved_expr_indices == self.expr_name_to_idx["tongue_right"])[0][0])
+        self._tongue_up_pos = int(np.where(self.solved_expr_indices == self.expr_name_to_idx["tongue_up"])[0][0])
+        self._tongue_down_pos = int(np.where(self.solved_expr_indices == self.expr_name_to_idx["tongue_down"])[0][0])
+        self._tongue_all_pos = np.array(
+            [self._tongue_out_pos, self._tongue_left_pos, self._tongue_right_pos, self._tongue_up_pos, self._tongue_down_pos],
+            dtype=np.int32,
+        )
+        # 66 dedicated GLR-729 tongue landmarks (indices 357..394 and 701..728)
+        self._tongue_lm_mask = np.zeros(729, dtype=bool)
+        self._tongue_lm_mask[357:395] = True
+        self._tongue_lm_mask[701:729] = True
+        # Per-expression regularization prior (lighter on tongue so +Z perspective & tip motion aren't over-damped!)
+        self._prior_ex_vec = np.full(self.num_solved_expr, 12.0, dtype=np.float32)
+        self._prior_ex_vec[self._tongue_out_pos] = 1.2
+        self._prior_ex_vec[self._tongue_left_pos] = 3.2
+        self._prior_ex_vec[self._tongue_right_pos] = 3.2
+        self._prior_ex_vec[self._tongue_up_pos] = 3.2
+        self._prior_ex_vec[self._tongue_down_pos] = 3.2
         self._base_eye_gap_l = max(0.3, float(self.template_lm[170, 1] - self.template_lm[179, 1]))
         self._base_eye_gap_r = max(0.3, float(self.template_lm[541, 1] - self.template_lm[550, 1]))
 
@@ -602,7 +628,22 @@ class GNMTracker:
             base_v = self.template_lm[idx_u]  # (N, 3) float32
             px_u = px[idx_u]
             py_u = py[idx_u]
-            role_w = np.where(self.roles_lm[idx_u] == 0, np.float32(1.0), np.float32(0.35))
+            px_per_cm = focal / max(15.0, float(t_cam[2]))
+            # Measure live inner-lip opening (lm 226 upper / lm 233 lower) to gate occluded tongue landmarks cleanly
+            lip_gap_cm = (
+                max(0.0, float(py[233] - py[226]) / px_per_cm)
+                if (sd[226] < 0.035 and sd[233] < 0.035)
+                else 0.0
+            )
+            mouth_open_pre = float(
+                np.clip((max(lip_gap_cm, float(sol_ex[self._jaw_pos]) * 1.9) - 0.25) / 0.80, 0.0, 1.0)
+            )
+            is_tongue_u = self._tongue_lm_mask[idx_u]
+            role_w = np.where(
+                is_tongue_u,
+                np.float32(0.02 + 1.38 * mouth_open_pre),
+                np.where(self.roles_lm[idx_u] == 0, np.float32(1.0), np.float32(0.35)),
+            )
             sd_norm = np.maximum(np.float32(0.005), sd[idx_u] * np.float32(side / focal))
             w_invvar = np.float32(1.0) / (sd_norm * sd_norm)
 
@@ -610,15 +651,14 @@ class GNMTracker:
             half_w = np.float32(w * 0.5)
             half_h = np.float32(h * 0.5)
             prior_id = np.float32(35.0 if fit_identity else 1e7)
-            prior_ex = np.float32(12.0)
+            prior_ex_vec = self._prior_ex_vec
             prior_tr = np.float32(25.0)
 
             Ju = np.empty((len(idx_u), K_dim), dtype=np.float32)
             Jv = np.empty((len(idx_u), K_dim), dtype=np.float32)
 
-            # Single fast warm-started Gauss-Newton iteration per 30 Hz frame (< 0.8 ms!)
-            # (2 iterations only on first 4 lock frames for instant acquisition!)
-            n_iters = 2 if self.lock_frames <= 4 else 1
+            # Fast warm-started Gauss-Newton (2 iters during acquisition or open-mouth tongue tracking, 1 otherwise)
+            n_iters = 2 if (self.lock_frames <= 4 or mouth_open_pre > 0.15) else 1
             for _ in range(n_iters):
                 w_all = np.concatenate([sol_id, sol_ex])  # (K_b,)
                 # (N, 3, K_b) @ (K_b,) -> (N, 3) via fast C BLAS!
@@ -654,8 +694,8 @@ class GNMTracker:
                 diag_idx = np.arange(K_dim)
                 H[diag_idx[:n_id], diag_idx[:n_id]] += prior_id
                 g_vec[:n_id] -= prior_id * sol_id
-                H[diag_idx[n_id:K_b], diag_idx[n_id:K_b]] += prior_ex
-                g_vec[n_id:K_b] -= prior_ex * sol_ex
+                H[diag_idx[n_id:K_b], diag_idx[n_id:K_b]] += prior_ex_vec
+                g_vec[n_id:K_b] -= prior_ex_vec * sol_ex
                 H[diag_idx[K_b:], diag_idx[K_b:]] += prior_tr
                 g_vec[K_b:] -= prior_tr * sol_tr
 
@@ -671,7 +711,6 @@ class GNMTracker:
                     break
 
             # Direct geometric eyelid aperture check (rig.js.txt pairs 170/179 & 541/550) for snappy blinks
-            px_per_cm = focal / max(15.0, float(t_cam[2]))
             for ex_pos, hi, lo, base_gap in [
                 (self._eye_l_pos, 170, 179, self._base_eye_gap_l),
                 (self._eye_r_pos, 541, 550, self._base_eye_gap_r),
@@ -681,6 +720,27 @@ class GNMTracker:
                     blink_geom = float(np.clip(1.0 - (obs_cm / max(0.35, base_gap * 0.92)), 0.0, 1.0))
                     if blink_geom > 0.35:
                         sol_ex[ex_pos] = max(float(sol_ex[ex_pos]), blink_geom)
+
+            # 5-Axis Tongue Tracking Gate & Monocular +Z Protrusion Coupling (GLR-729 tongue tip lm 393 + lower lip lm 233)
+            mouth_open = float(
+                np.clip((max(lip_gap_cm, float(sol_ex[self._jaw_pos]) * 1.9) - 0.22) / 0.72, 0.0, 1.0)
+            )
+            if mouth_open > 0.05:
+                t_out = float(sol_ex[self._tongue_out_pos])
+                t_lat = max(float(sol_ex[self._tongue_left_pos]), float(sol_ex[self._tongue_right_pos]))
+                t_dn = float(sol_ex[self._tongue_down_pos])
+                t_up = float(sol_ex[self._tongue_up_pos])
+                # tongue_down pulls -2.86 cm in Z; couple tongue_out so downward/sideways licks protrude cleanly past lips!
+                t_out = max(t_out, 0.72 * t_dn + 0.40 * max(t_lat, t_up))
+                # Frontal-camera tip-drop check: when tongue tip (lm 393) reaches/passes lower inner lip (lm 233)
+                if sd[393] < 0.028 and sd[233] < 0.032:
+                    tip_past_lip_cm = (float(py[393]) - (float(py[233]) - 0.40 * px_per_cm)) / px_per_cm
+                    if tip_past_lip_cm > 0.0:
+                        t_out = max(t_out, float(np.clip(tip_past_lip_cm / 1.25, 0.0, 1.25)))
+                sol_ex[self._tongue_out_pos] = float(np.clip(t_out, 0.0, 1.35))
+                sol_ex[self._tongue_all_pos] *= np.float32(mouth_open)
+            else:
+                sol_ex[self._tongue_all_pos] = np.float32(0.0)
 
             self.tvec += (M.astype(np.float64) @ sol_tr.astype(np.float64)).reshape(3, 1) * 0.45
 

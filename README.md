@@ -10,10 +10,11 @@ Adapted from [boona13/GNM-Lens-Studio](https://github.com/boona13/GNM-Lens-Studi
 
 ## Highlights
 
-- **100% In-Process GPU Pipeline:** Runs `Assets/GLR.onnx` (**Google GLR Head Small v4**, 729 facial landmarks) via `onnxruntime-directml` directly inside TouchDesigner's Python 3.11 runtime (**~3.5–5 ms / >130 FPS inference on RTX 4090**) without conflicting with TouchDesigner's bundled CUDA libraries.
+- **100% In-Process 60 FPS GPU Pipeline:** Runs `Assets/GLR.onnx` (**Google GLR Head Small v4**, 729 facial landmarks) via `onnxruntime-directml` on a dedicated background worker thread (`~3.5–5 ms` DirectML inference on RTX 4090) with frame-change deduplication, pre-transposed float32 BLAS Gauss-Newton solving (`< 1.2 ms`), and a **60 Hz vectorized One-Euro Filter** on the main thread (`< 0.7 ms`, locked **60.0 FPS**) — zero CUDA DLL conflicts.
 - **Zero-SDK Face Acquisition:** Uses OpenCV's lightweight **YuNet ONNX** (`230 KB`) to acquire full-frame faces at any distance on frame 1, then hands off to a smooth self-tracking crop driven directly by the 729 GLR landmarks.
-- **Full-729-Landmark Gauss-Newton / Cholesky Solver:** Vectorized NumPy solver (`< 0.6 ms/frame`) simultaneously estimates **24 GNM PCA identity modes**, **30 OpenXR facial expressions** (jaw drop, smile, frown, brow raise/lower, lip pucker/stretch, cheek raise, eyelid blinks), and **6-DoF head pose** with direct geometric eyelid aperture refinement.
+- **Full-729-Landmark + 5-Axis Tongue Solver:** Estimates **24 GNM PCA identity modes**, **35 OpenXR facial & tongue expressions** (jaw drop, smile, frown, brow raise/lower, lip pucker/stretch, cheek raise, eyelid blinks, plus **5-axis tongue tracking**: `tongue_out`, `tongue_left`, `tongue_right`, `tongue_up`, `tongue_down` driven by GLR's 66 tongue landmarks with mouth-open gating), and **6-DoF head pose**.
 - **GPU POP Morph Bank (`glslPOP`):** All **93 float32 morph targets** (`24` identity + `68` OpenXR expressions + `1` contour allowance) across `17,051` vertices / `33,836` triangles are packed into a lossless `rgba32float` GPU texture (`1024 × 1581`) and evaluated in parallel inside a single `glslPOP` compute shader + `normalPOP`.
+- **Realistic 14,400-Strand GPU POP Hair with RTX Raytraced Real-Mesh Collision (`GNM_Hair_POP`):** `14,400` strands × `12` segments (`172,800` GPU vertices) attached via barycentric scalp coordinates, simulated with an 8-pass `feedbackPOP` + `glslPOP` Verlet & Red-Black constraint solver + `linesmoothPOP` spline smoothing, **native TD 2025 hardware raytraced collision (`colpop` / `rayQueryEXT`) directly against the live 33,836-triangle GNM head mesh** (`~0.87 ms` GPU), Kajiya-Kay dual-lobe anisotropic hair shading, 8x MSAA Alpha-to-Coverage depth occlusion, 5 style presets, and 6 color palettes.
 - **Fixed-Camera Studio Bust Kinematics:** By default (`Fixed Bust — Anchored Shoulders`), shoulders and torso remain rock-solid in front of a fixed studio camera while the head rotates anatomically around the GNM neck joint (`headW = 1.0 - neck_weight`) with optical-ray pitch/yaw compensation and one-click neutral pose calibration.
 - **Live Face-Emitted POP Particles & Trails (`GNM_Particles_POP`):** `particlePOP` + `forceradialPOP` + `noisePOP` + `trailPOP` (`PartId`-matched continuous line strips) launched along live face normals `N` and dynamically amplified by jaw opening & smiles.
 - **5 Sculptural GPU POP Mesh FX (`GNM_Mesh_FX_POP`):** Polygonal Shatter (`facetPOP`), Crystalline Spikes (`extrudePOP`), Neural Plexus Web (`proximityPOP`), 3D Prism Armor Mask (`copyPOP`), and Liquid Twist & Wave (`twistPOP`), paired with Cerulean GLSL, Liquid Chrome PBR, and Iridescent Thin-Film Hologram shaders.
@@ -43,6 +44,7 @@ GLR_Tracker (GLRTrackerEXT — Python 3.11 + DirectML)
    │       └─► glslPOP (93 morphs + 2-joint anatomical neck-pivot skinning)
    │             └─► normalPOP (GPU normals) ─► noisePOP ─► transformPOP
    │                   ├──► out_mesh   ──► GNM_Mesh_FX_POP (Shatter / Crystal / Plexus / Voxels / Liquid)
+   │                   ├──► out_mesh   ──► GNM_Hair_POP (14.4k strands, 8-pass Verlet + RTX rayQueryEXT mesh collision)
    │                   ├──► out_points ──► GNM_Particles_POP (particlePOP + forceradialPOP + trailPOP)
    │                   └──► out_wire   ──► Topological Wireframe POP
    │
@@ -79,14 +81,16 @@ This script:
 Open **TouchDesigner 2025+**, open the Textport (`Alt + T`), and run:
 ```python
 exec(open(r"<path-to-repo>\TouchDesigner\build_td_network.py", encoding="utf-8").read())
+# Optional: add 14,400-strand GPU POP hair with RTX real-mesh collision
+exec(open(r"<path-to-repo>\TouchDesigner\build_hair_pop.py", encoding="utf-8").read())
 ```
-This builds the entire modular network inside **`/project1/GNM_POP_Studio`**, connects a preview null at **`/project1/null_gnm_preview`**, initializes DirectML GPU inference, and starts the live GPU POP particle simulation immediately.
+This builds the entire modular network inside **`/project1/GNM_POP_Studio`**, connects a preview null at **`/project1/null_gnm_preview`**, initializes async DirectML GPU inference (60 FPS), and starts both the GPU POP hair and particle simulations immediately.
 
 ---
 
 ## Custom Parameter Reference (`/project1/GNM_POP_Studio`)
 
-Select `/project1/GNM_POP_Studio` to control the entire system from 5 parameter pages:
+Select `/project1/GNM_POP_Studio` to control the entire system from 6 parameter pages:
 
 ### 1. `GNM Controls`
 | Parameter | Description |
@@ -122,7 +126,12 @@ Inactive branches are automatically bypassed on GPU so only the selected effect 
 - **`Liquid Twist & Wave`** (`twistPOP` + `glslPOP` + `normalPOP`): torsional liquid mercury warp across the live face.
 - **Surface Material** (`Fxshader`): `Auto`, `Iridescent Hologram (GLSL)`, `Liquid Chrome (PBR)`, `Cerulean Anatomical (GLSL)`, or `Electric Wireframe`.
 
-### 5. `Manual Test`
+### 5. `POP Hair` (`GNM_Hair_POP`)
+- **Presets & Color**: `Hair Style Preset` (`Natural Medium`, `Long Flowing`, `Short Textured`, `Wavy Curly`, `Cyber Long`) and `Hair Color` (`Dark Espresso`, `Warm Chestnut`, `Platinum Blonde`, `Copper Auburn`, `Jet Black`, `Cyber Cyan`).
+- **Physics & Grooming**: `Hair Length`, `Gravity`, `Root Volume / Stiffness`, `Air Damping`, `Breeze / Wind`, `Wave & Curl`, `Part Offset (-L / +R)`, `Strand Width (px)`, and `Reset Hair Physics`.
+- Collides directly against the live deformed 33,836-triangle GNM head/face/ear/neck/shoulder mesh using TouchDesigner 2025's hardware raytraced `glslPOP` acceleration structure (`colpop` + `rayQueryEXT`).
+
+### 6. `Manual Test`
 Disable `GLR 729 Tracking` to test GPU POP morphs without a camera using `Manual Jaw Drop` (reveals teeth & tongue), `Manual Smile`, `Manual Blink`, and `Manual Identity Morph`.
 
 ---

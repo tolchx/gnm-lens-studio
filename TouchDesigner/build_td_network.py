@@ -405,7 +405,7 @@ class GLRTrackerEXT:
     # Parameter executeDAT for Resetfit & Calibratepose pulses on parent.GnmStudio
     pexec = trk.create("parameterexecuteDAT", "parexec_reset")
     _set_pos(pexec, 400, -140)
-    pexec.par.op = ".."
+    pexec.par.op = "../.."
     pexec.par.pars = "Resetfit Calibratepose"
     pexec.par.builtin = False
     pexec.par.onpulse = True
@@ -877,7 +877,7 @@ void main() {{
     # Reset pulse handler for particles & trails
     pexec_prt = prt.create("parameterexecuteDAT", "parexec_reset_part")
     _set_pos(pexec_prt, 560, -140)
-    pexec_prt.par.op = ".."
+    pexec_prt.par.op = "../.."
     pexec_prt.par.pars = "Resetparticles"
     pexec_prt.par.builtin = False
     pexec_prt.par.onpulse = True

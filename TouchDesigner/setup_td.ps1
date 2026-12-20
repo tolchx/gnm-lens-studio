@@ -37,8 +37,11 @@ if (-not (Test-Path $yunetPath)) {
     Invoke-WebRequest -Uri "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx" -OutFile $yunetPath
 }
 
-Write-Host "[3/3] Generating TouchDesigner POP GPU assets from GNM v4 OpenXR weights ..."
+Write-Host "[3/4] Generating TouchDesigner POP GPU assets from GNM v4 OpenXR weights ..."
 & $PythonExe (Join-Path $TdDir "build_gnm_assets.py")
 
+Write-Host "[4/4] Generating 14,400-strand GPU POP hair root & clumping tables ..."
+& $PythonExe (Join-Path $TdDir "build_hair_assets.py")
+
 Write-Host ""
-Write-Host "Setup complete! Open TouchDesigner 2025+ and run TouchDesigner/build_td_network.py (or open your .toe)."
+Write-Host "Setup complete! Open TouchDesigner 2025+ and run TouchDesigner/build_td_network.py (and TouchDesigner/build_hair_pop.py for realistic GPU POP hair)."
