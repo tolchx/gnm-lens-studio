@@ -1,86 +1,142 @@
-# GNM Adaptive for Lens Studio
+# GNM v4 OpenXR + GLR 729 Landmarks — TouchDesigner 2025 Native POPs
 
-![A blue mesh and a chrome version of the same generic GNM head, rendered in Lens Studio](docs/preview.png)
+![GNM v4 OpenXR running natively on GPU POPs in TouchDesigner 2025: Cerulean + 729 Landmarks, Polygonal Shatter Hologram, and Neural Plexus Web](docs/td_preview.png)
 
-**[Download the Lens Studio project](https://github.com/boona13/GNM-Lens-Studio/releases/download/v0.1.1/GNM-Adaptive-v0.1.1.zip)** · [Full repository ZIP](https://github.com/boona13/GNM-Lens-Studio/archive/refs/heads/main.zip) · [Report an issue](https://github.com/boona13/GNM-Lens-Studio/issues)
+Real-time **Google GNM v4 OpenXR** parametric 3D head tracking, GPU morph deformation, face-emitted particles, and sculptural mesh FX running **100% natively inside TouchDesigner 2025+** using **POPs (GPU Point Operators)** and **ONNX Runtime DirectML** — no external servers, no OSC/Spout bridges, no SnapML or NVIDIA AR SDK required.
 
-Fit a moving 3D head to one face at a time. Try the blue mesh, switch to chrome, or use the landmarks to drive your own effect.
+Adapted from [boona13/GNM-Lens-Studio](https://github.com/boona13/GNM-Lens-Studio) to take full advantage of TouchDesigner 2025's GPU POP compute architecture. The original Lens Studio project (`GNM Adaptive.esproj`, `Assets/`, `Conversion/`) remains intact in this repository.
 
-## Open in Lens Studio
+---
 
-1. **Download and unzip** the project above. If you already cloned this repository or used **Code → Download ZIP**, you have everything you need.
-2. Open **GNM Adaptive.esproj** in **Lens Studio desktop**. Keep the folders together and let the first import finish. Tested with Lens Studio 5.25.2 on macOS.
-3. **Tap Preview** to cycle through the five views. The included layout selects Lens Studio’s built-in **Open Mouth Person 6** clip. If a different clip appears, select that sample or switch to your camera.
+## Highlights
 
-The mesh, Google landmark model, material, tracking script and Preview settings are included. No terminal commands, model downloads, plugins, API keys or per-person calibration are needed to run the Lens.
+- **100% In-Process GPU Pipeline:** Runs `Assets/GLR.onnx` (**Google GLR Head Small v4**, 729 facial landmarks) via `onnxruntime-directml` directly inside TouchDesigner's Python 3.11 runtime (**~3.5–5 ms / >130 FPS inference on RTX 4090**) without conflicting with TouchDesigner's bundled CUDA libraries.
+- **Zero-SDK Face Acquisition:** Uses OpenCV's lightweight **YuNet ONNX** (`230 KB`) to acquire full-frame faces at any distance on frame 1, then hands off to a smooth self-tracking crop driven directly by the 729 GLR landmarks.
+- **Full-729-Landmark Gauss-Newton / Cholesky Solver:** Vectorized NumPy solver (`< 0.6 ms/frame`) simultaneously estimates **24 GNM PCA identity modes**, **30 OpenXR facial expressions** (jaw drop, smile, frown, brow raise/lower, lip pucker/stretch, cheek raise, eyelid blinks), and **6-DoF head pose** with direct geometric eyelid aperture refinement.
+- **GPU POP Morph Bank (`glslPOP`):** All **93 float32 morph targets** (`24` identity + `68` OpenXR expressions + `1` contour allowance) across `17,051` vertices / `33,836` triangles are packed into a lossless `rgba32float` GPU texture (`1024 × 1581`) and evaluated in parallel inside a single `glslPOP` compute shader + `normalPOP`.
+- **Fixed-Camera Studio Bust Kinematics:** By default (`Fixed Bust — Anchored Shoulders`), shoulders and torso remain rock-solid in front of a fixed studio camera while the head rotates anatomically around the GNM neck joint (`headW = 1.0 - neck_weight`) with optical-ray pitch/yaw compensation and one-click neutral pose calibration.
+- **Live Face-Emitted POP Particles & Trails (`GNM_Particles_POP`):** `particlePOP` + `forceradialPOP` + `noisePOP` + `trailPOP` (`PartId`-matched continuous line strips) launched along live face normals `N` and dynamically amplified by jaw opening & smiles.
+- **5 Sculptural GPU POP Mesh FX (`GNM_Mesh_FX_POP`):** Polygonal Shatter (`facetPOP`), Crystalline Spikes (`extrudePOP`), Neural Plexus Web (`proximityPOP`), 3D Prism Armor Mask (`copyPOP`), and Liquid Twist & Wave (`twistPOP`), paired with Cerulean GLSL, Liquid Chrome PBR, and Iridescent Thin-Film Hologram shaders.
 
-For a quick tracking check, look for **GNM Adaptive | Google GLR tracking** in Logger. To try another person, let the first face leave the frame before the next one enters.
+---
 
-| Tap order | View | Script index |
-| --- | --- | --- |
-| Start | Blue mesh with a hairline blend | 0 |
-| 1 | Full scalp | 3 |
-| 2 | Google landmarks | 1 |
-| 3 | Reflective chrome | 4 |
-| 4 | Camera | 2 |
+## Architecture (`TouchDesigner/`)
 
-The next tap returns to the blue mesh. The header shows the generic model. Lens Studio supplies the sample video. This project contains no personal calibration profiles.
-
-**Want to modify the model converter?** The [full repository](https://github.com/boona13/GNM-Lens-Studio) also includes all four original Google model inputs, the [runtime source](https://github.com/boona13/GNM-Lens-Studio/blob/main/Conversion/rig.js.txt), tests and [rebuild instructions](https://github.com/boona13/GNM-Lens-Studio/blob/main/docs/BUILD.md). The smaller project ZIP skips those developer tools. Both open the same Lens.
-
-## What can I build with it?
-
-- **A character mask that talks.** Use the moving jaw, lips, teeth and tongue already in the head mesh. The mouth uses ten reusable poses plus expression controls. Teeth and tongue follow the pose and are not individually tracked.
-- **A fitted helmet or headphones.** Use the skull and ear geometry to position an accessory. For occlusion, give the head a depth-writing material with colour writes disabled and draw the accessory afterwards. The sample ships with visible materials.
-- **A custom surface effect.** Open [Cerulean.graphShader](Assets/Cerulean.graphShader). The chrome view shows how the same head can carry a second material response. The UV channels here encode material regions, fade and grid data. They are not a conventional face-paint atlas.
-
-For basic face paint or a simple nose attachment, Lens Studio’s own [Face Mesh](https://developers.snap.com/lens-studio/features/ar-tracking/face/face-mesh) and Head Binding are lighter ways to start. This project is useful when you need the GNM topology, its extra anatomy, or the Google landmark indices.
-
-## Use the script
-
-Select **GNM Adaptive** in Scene Hierarchy. Leave **Fit Identity** on for adaptive proportions. **Gain** scales expression strength, **Size** adjusts overall coverage and **Diagnostics** prints periodic measurements. Turn **Tap To Compare** off if your effect uses taps.
-
-To change to chrome when the mouth opens, add this JavaScript to a separate Script Component after the GNM component. Assign the **GNM Adaptive** Script Component to the **gnm** input. Disable **Tap To Compare** first.
-
-```js
-//@input Component.ScriptComponent gnm
-let chrome = false;
-script.createEvent("LateUpdateEvent").bind(function () {
-    const rig = script.gnm;
-    const open = rig.getExpression("jaw_drop");
-    const next = rig.isGLRTracking() && open > (chrome ? 0.22 : 0.38);
-    if (next !== chrome) {
-        chrome = next;
-        rig.setView(chrome ? 4 : 0);
-    }
-});
+```
+VideoIn (videodeviceinTOP / moviefileinTOP)
+   │
+   ▼
+GLR_Tracker (GLRTrackerEXT — Python 3.11 + DirectML)
+   ├── YuNet ONNX (230 KB) ──► Adaptive 448×448 RGB [0..255] crop
+   ├── Google GLR v4 (Assets/GLR.onnx) ──► 729 2D landmarks + log-variance
+   ├── OpenCV solvePnP + 2-iter Gauss-Newton Cholesky Solver
+   └── Outputs:
+        ├── out_weights (93 float32 morph weights)
+        ├── out_pose    (tx/ty/tz, rx/ry/rz, neck_rx/ry/rz, expressions, telemetry)
+        └── out_lm729   (729 × [px, py, pz, conf] in 3D GNM space)
+   │
+   ├──► GNM_Assets (rgba32float scriptTOP banks: gnm_morphs.npy + gnm_meta.npy)
+   │         │
+   │         ▼
+   ├──► GNM_POP_Deformer (100% GPU POPs)
+   │     fileinPOP (gnm_base.ply, 17,051 pts / 33,836 tris)
+   │       └─► glslPOP (93 morphs + 2-joint anatomical neck-pivot skinning)
+   │             └─► normalPOP (GPU normals) ─► noisePOP ─► transformPOP
+   │                   ├──► out_mesh   ──► GNM_Mesh_FX_POP (Shatter / Crystal / Plexus / Voxels / Liquid)
+   │                   ├──► out_points ──► GNM_Particles_POP (particlePOP + forceradialPOP + trailPOP)
+   │                   └──► out_wire   ──► Topological Wireframe POP
+   │
+   ├──► GNM_Landmarks_POP (choptoPOP ──► 729 live 3D GLR landmarks as POP points)
+   │
+   └──► Render_Stage (Cerulean GLSL, Chrome PBR + HDR Env, Hologram GLSL, Line/Sprite MATs, HUD + PiP)
 ```
 
-| Method | Result |
-| --- | --- |
-| `isGLRTracking()` | Whether there is a recent Google landmark fit |
-| `getLandmark(i)` | Normalized screen coordinates for a Google index from 0 to 728, or null if unavailable. Coordinates can fall outside the screen. |
-| `getIdentity()` | Copy of the current 24 shape coefficients, or an empty array after reset. These values describe proportions. The script does not identify people. |
-| `getExpression(name)` | A live control such as `jaw_drop`, `eyes_closed_l` or `lip_corner_puller_r` |
-| `getVisual()` | The runtime RenderMeshVisual for the head |
-| `setView(index)` | Switches to a view in the table above |
+---
 
-## How it works
+## Quick Start (TouchDesigner 2025+ on Windows)
 
-Snap’s tracking supplies head pose, eye positions, an initial crop and expression updates. SnapML runs **Google GLR Head Small v4** on that crop. The Lens decodes 729 landmark predictions and their uncertainty. A custom JavaScript solver estimates 24 shape coefficients plus pose, scale, neck and expression corrections. It rotates through subsets of landmarks to keep each update affordable. The renderer uses a converted **GNM v4 OpenXR** head with 18,481 render vertices, 33,836 triangles and 155 morph targets.
+### Requirements
+- **Windows 10 / 11** with a DirectX 12 GPU (tested on **NVIDIA RTX 4090**)
+- **TouchDesigner 2025.30000+** (tested on **2025.32460**, POP family required)
+- Python 3.11+ with `pip` available to run the one-time setup script
 
-The full Google video optimizer is an offline workflow. This live approximation can differ from a personalized offline fit, especially at the eyelids, lip line, ears and hairline. The hairline blend uses position and camera brightness. It can expose the scalp on short hair. Try full scalp mode in that case. Beards, occlusion, extreme angles and rapid movement can reduce accuracy. A direct cut between people in the same position can briefly retain the previous shape.
+### 1. Clone the repository
+```powershell
+git clone https://github.com/tolchx/gnm-lens-studio.git
+cd gnm-lens-studio
+```
 
-**Privacy.** The included script processes the current face locally. It clears shape estimates on tracking loss, a large crop discontinuity or a prolonged gap in successful fits. The script does not record, upload or save face profiles.
+### 2. Run the one-step TouchDesigner setup
+```powershell
+powershell -ExecutionPolicy Bypass -File .\TouchDesigner\setup_td.ps1
+```
+This script:
+1. Installs `onnxruntime-directml` cleanly into `TouchDesigner/py311_deps` (isolated for TD's Python 3.11 — zero conflicts with TouchDesigner's bundled CUDA DLLs).
+2. Ensures `TouchDesigner/gnm_assets/yunet.onnx` (`230 KB`) is present.
+3. Runs [TouchDesigner/build_gnm_assets.py](TouchDesigner/build_gnm_assets.py) against the included `Conversion/weights/gnm-v4/v4_0/gnm_openxr_head.npz` and `glr_head_small/metadata.json` to generate `gnm_morphs.npy` (`1024 × 1581` float32), `gnm_meta.npy`, `gnm_base.ply`, `gnm_solver_data.npz`, and `gnm_manifest.json`.
 
-## Performance and troubleshooting
+### 3. Build `/project1/GNM_POP_Studio` inside TouchDesigner
+Open **TouchDesigner 2025+**, open the Textport (`Alt + T`), and run:
+```python
+exec(open(r"<path-to-repo>\TouchDesigner\build_td_network.py", encoding="utf-8").read())
+```
+This builds the entire modular network inside **`/project1/GNM_POP_Studio`**, connects a preview null at **`/project1/null_gnm_preview`**, initializes DirectML GPU inference, and starts the live GPU POP particle simulation immediately.
 
-Two short Lens Studio Preview runs on an Apple M3 Max recorded **30.3–30.6 preview updates/s**, **30.0–30.3 expression updates/s** and **13.8–15.2 GLR predictions/s**. The first run can be slower while assets load. These are desktop measurements. Phone performance, Snapchat submission limits and Specs compatibility have not been validated.
+---
 
-- **Head moves but there are no dots.** Snap tracking can start before GLR. Look for both Logger messages, wait for import, then reset Preview. Check GPU support and any SnapML loading errors.
-- **Head fits the previous person.** Let the frame clear briefly. Confirm Fit Identity is enabled. Use Reset Preview if needed.
-- **Missing assets after a download.** Extract the whole archive before opening the project. Keep the .meta files beside their assets. Both the project ZIP and a normal Git clone contain real model files, with no Git LFS step.
+## Custom Parameter Reference (`/project1/GNM_POP_Studio`)
+
+Select `/project1/GNM_POP_Studio` to control the entire system from 5 parameter pages:
+
+### 1. `GNM Controls`
+| Parameter | Description |
+| :--- | :--- |
+| **Video Source** (`Source`) | Switch between live `Webcam` (`videodeviceinTOP`) and `Movie / Image` (`moviefileinTOP`). |
+| **GLR 729 Tracking** (`Trackactive`) | Toggle real-time DirectML 729-landmark tracking on/off. |
+| **Fit Identity (24 PCA)** (`Fitidentity`) | Adapt the 24 GNM identity shape modes to match your facial proportions. |
+| **Mirror Webcam** (`Mirror`) | Horizontal mirror for natural self-view tracking (also mirrors PiP and camera overlay). |
+| **Camera / Pose Mode** (`Posemode`) | `Fixed Bust (Anchored Shoulders)` *(default)*, `Fixed Camera (Centered Head)`, or `Free 6-DoF (AR Overlay)`. |
+| **Head Rotation Scale** (`Rotscale`) | Scales head pitch/yaw/roll amplitude (default `0.72`). |
+| **Zero / Center Pose** (`Calibratepose`) | Captures your current posture as neutral `(0°, 0°, 0°)` to eliminate webcam angle offset. |
+| **Expression Gain / Smoothing / Contour** | Tune expression strength, temporal damping, and silhouette contour allowance. |
+| **Track Every N Frames** (`Trackstride`) | Run GLR every frame (`1`) or stride (`2–4`) while POP rendering continues at 60 FPS. |
+
+### 2. `POP Visuals`
+| Parameter | Description |
+| :--- | :--- |
+| **View Mode** (`Viewmode`) | `Cerulean GNM`, `Reflective Chrome PBR`, `Pure Face Particles & Trails`, `Point Cloud (17k POP)`, `Topological Wireframe`, `729 GLR Landmarks`, or `Camera Overlay`. |
+| **Show 729 Landmarks POP** | Overlay the 729 tracked Google GLR landmarks as 3D cyan POP points glued to the mesh. |
+| **POP Sculpt Noise** (`Noiseamp`) | Live GPU `noisePOP` sculptural displacement directly on top of the tracked face. |
+| **Show Telemetry HUD / Webcam PiP** | Toggle top telemetry bar (`LOCKED`, valid landmark count, ms) and bottom-right mirrored webcam monitor. |
+
+### 3. `POP Particles` (`GNM_Particles_POP`)
+- **Emit Source**: `out_points` (`17,051` deformed vertices) or `out_mesh` (`sprinklePOP` surface distribution).
+- **Physics & Style**: `Birth Rate`, `Particle Life`, `Face Normal Emit Vel`, `Vortex Swirl Force` (centered dynamically on the tracked head), `Radial Outward Force`, `Upward Buoyancy`, `Turbulence Amp`, `Trail Length`, `Trail Width`, `Expression Burst Gain`, and `Reset Particles & Trails`.
+
+### 4. `POP Mesh FX` (`GNM_Mesh_FX_POP`)
+Inactive branches are automatically bypassed on GPU so only the selected effect cooks:
+- **`Polygonal Shatter & Spin`** (`facetPOP unique` + `glslPOP`): splits all `33,836` triangles into independent rotating shards driven by a traveling wave + jaw/smile burst.
+- **`Crystalline Spikes`** (`glslPOP` + `extrudePOP` tapered + `normalPOP`): extrudes live face triangles into `135,344` faceted crystal prisms.
+- **`Neural Plexus Web`** (`sprinklePOP` + `proximityPOP`): dynamic GPU spatial-hash filament web spanning the live tracked face.
+- **`3D Prism Armor Mask`** (`sprinklePOP` + `boxPOP` + `copyPOP`): `2,200` 3D micro-prisms aligned to live surface normals `N`, pulsing with wave & expressions.
+- **`Liquid Twist & Wave`** (`twistPOP` + `glslPOP` + `normalPOP`): torsional liquid mercury warp across the live face.
+- **Surface Material** (`Fxshader`): `Auto`, `Iridescent Hologram (GLSL)`, `Liquid Chrome (PBR)`, `Cerulean Anatomical (GLSL)`, or `Electric Wireframe`.
+
+### 5. `Manual Test`
+Disable `GLR 729 Tracking` to test GPU POP morphs without a camera using `Manual Jaw Drop` (reveals teeth & tongue), `Manual Smile`, `Manual Blink`, and `Manual Identity Morph`.
+
+---
+
+## Implementation Notes
+
+- **GLR Input Scale:** `Assets/GLR.onnx` expects `float32` RGB values in **`[0.0, 255.0]`** (matching SnapML's `scale=1.0` on 8-bit textures after `Conversion/onnx_export.py` removes the TFLite uint8 cast). Feeding `[0.0, 1.0]` drops landmark confidence to zero.
+- **Privacy:** All face detection, landmark inference, and shape fitting run 100% locally in memory. No images, landmarks, or face profiles are recorded or transmitted.
+- **Original Lens Studio Project:** To open the original Lens Studio project (`GNM Adaptive.esproj`) or rebuild the source assets with `Conversion/rebuild.py`, see [docs/BUILD.md](docs/BUILD.md).
+
+---
 
 ## Attribution
 
-Independent project by Ibrahim Boona. Built with [Google GNM](https://github.com/google/GNM), [GNM v4](https://huggingface.co/google/gnm-v4), [GLR v4](https://huggingface.co/google/glr-v4) and [SnapML](https://developers.snap.com/lens-studio/features/snap-ml/ml-component/scripting-ml-component). See [LICENSE](LICENSE) and [NOTICE](NOTICE) for attribution and modifications. This project is unaffiliated with Google and Snap.
+- TouchDesigner 2025 POPs native adaptation, DirectML runtime, particle/trail simulation, and GPU POP mesh FX by **tolchx**.
+- Original Lens Studio port (`GNM Adaptive`) by **Ibrahim Boona** ([boona13/GNM-Lens-Studio](https://github.com/boona13/GNM-Lens-Studio)).
+- Built with [Google GNM](https://github.com/google/GNM), [GNM v4](https://huggingface.co/google/gnm-v4), [GLR v4](https://huggingface.co/google/glr-v4), and [OpenCV Zoo YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet). See [LICENSE](LICENSE) and [NOTICE](NOTICE) for licensing and attribution details.

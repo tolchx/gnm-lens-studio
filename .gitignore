@@ -34,3 +34,15 @@ Conversion/weights/**
 !Conversion/weights/gnm-v4/v4_0/gnm_openxr_head.npz
 !Conversion/weights/gnm-v4/v4_0/gnm_head.npz
 Conversion/rebuilt/
+
+# TouchDesigner local runtime deps, generated morph bank (>25MB), and backups
+TouchDesigner/py311_deps/
+TouchDesigner/gnm_assets/gnm_morphs.npy
+TouchDesigner/gnm_assets/gnm_morphs.tif
+TouchDesigner/gnm_assets/gnm_meta.tif
+TouchDesigner/gnm_assets/gnm_base.obj
+TouchDesigner/Backup/
+TouchDesigner/.tdmcp/
+TouchDesigner/.agents/
+TouchDesigner/.claude/
+TouchDesigner/_dbg_*
