@@ -211,6 +211,12 @@ def build_gnm_pop_studio():
     if chosen_cam:
         cam_in.par.device = chosen_cam
         studio.par.Camdevice = chosen_cam
+        # Force 30Hz/60Hz capture format (avoids USB YUY2 defaulting to 5Hz!)
+        fmt_names = list(cam_in.par.signalformat.menuNames)
+        for pref in ("f1280x720p-60.00hz", "f1280x720p-30.00hz", "f640x360p-30.00hz", "f640x480p-30.00hz", "f1920x1080p-30.00hz"):
+            if pref in fmt_names:
+                cam_in.par.signalformat = pref
+                break
 
     movie_in = vid.create("moviefileinTOP", "movie_in")
     _set_pos(movie_in, 0, -50)
@@ -329,6 +335,10 @@ class GLRTrackerEXT:
     @property
     def Tracker(self):
         return self.tracker
+
+    def onDestroyTD(self):
+        if self.tracker is not None and hasattr(self.tracker, "shutdown"):
+            self.tracker.shutdown()
 
     def ResetFit(self):
         if self.tracker is not None:
@@ -1676,7 +1686,7 @@ void main() {
         "FX: {parent.GnmStudio.par.Meshfx.eval().upper()}   |   "
         "View: {parent.GnmStudio.par.Viewmode.eval().upper()}   |   "
         "GLR 729: {'LOCKED' if float(op('in_pose')['tracking']) > 0.5 else 'MANUAL/IDLE'} "
-        "({int(float(op('in_pose')['valid_pts']))}/729, {float(op('in_pose')['inference_ms']):.1f} ms)\""
+        "({int(float(op('in_pose')['valid_pts']))}/729, {float(op('in_pose')['fps_glr']):.0f} Hz, {float(op('in_pose')['inference_ms']):.1f} ms)\""
     )
 
     comp_hud = stg.create("compositeTOP", "comp_hud")
