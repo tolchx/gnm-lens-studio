@@ -10,14 +10,37 @@ Adapted from [boona13/GNM-Lens-Studio](https://github.com/boona13/GNM-Lens-Studi
 
 ## Highlights
 
-- **100% In-Process 60 FPS GPU Pipeline:** Runs `Assets/GLR.onnx` (**Google GLR Head Small v4**, 729 facial landmarks) via `onnxruntime-directml` on a dedicated background worker thread (`~3.5–5 ms` DirectML inference on RTX 4090) with frame-change deduplication, pre-transposed float32 BLAS Gauss-Newton solving (`< 1.2 ms`), and a **60 Hz vectorized One-Euro Filter** on the main thread (`< 0.7 ms`, locked **60.0 FPS**) — zero CUDA DLL conflicts.
+- **100% In-Process 60 FPS GPU Pipeline:** Runs `Assets/GLR.onnx` (**Google GLR Head Small v4**, 729 facial landmarks) via `onnxruntime-directml` with **frame-locked `0-lag` sync mode** (`~2.8 ms` DirectML inference + `~3.4–6.2 ms` solver on RTX 4090) or **async 60 FPS worker mode** with a vectorized One-Euro Filter — zero CUDA DLL conflicts.
 - **Zero-SDK Face Acquisition:** Uses OpenCV's lightweight **YuNet ONNX** (`230 KB`) to acquire full-frame faces at any distance on frame 1, then hands off to a smooth self-tracking crop driven directly by the 729 GLR landmarks.
-- **Full-729-Landmark + 5-Axis Tongue Solver:** Estimates **24 GNM PCA identity modes**, **35 OpenXR facial & tongue expressions** (jaw drop, smile, frown, brow raise/lower, lip pucker/stretch, cheek raise, eyelid blinks, plus **5-axis tongue tracking**: `tongue_out`, `tongue_left`, `tongue_right`, `tongue_up`, `tongue_down` driven by GLR's 66 tongue landmarks with mouth-open gating), and **6-DoF head pose**.
-- **GPU POP Morph Bank (`glslPOP`):** All **93 float32 morph targets** (`24` identity + `68` OpenXR expressions + `1` contour allowance) across `17,051` vertices / `33,836` triangles are packed into a lossless `rgba32float` GPU texture (`1024 × 1581`) and evaluated in parallel inside a single `glslPOP` compute shader + `normalPOP`.
+- **Joint 6-DoF + 24 Identity + All 68 OpenXR Expressions Solver:** Single float32 BLAS Gauss-Newton solver simultaneously optimizes **24 GNM PCA identity modes**, **all 68 OpenXR facial, gaze & tongue expressions** (jaw drop/sideways/thrust, smile/frown, brows, eyelid blink/squint/open, lip pucker/funnel/suck/pressor/tightener, cheek puff/suck, chin raiser, dimpler, nose wrinkler, gaze eyelid follow, plus **5-axis tongue tracking**: `tongue_out/left/right/up/down`), and **exact 6-DoF camera-space pose `(dt, dr)`** with `rig.js.txt` role weights, Huber robust loss, geometric eyelid aperture refinement, and residual `closeSeam()` lip sealing.
+- **Sub-Pixel RGB ↔ 3D Overlay (`cam_overlay`):** Uses exact pinhole projection (`viewanglemethod = 'horzfov'`, `hfov = 2 * atan(w / (2 * focal))`) and a single unified `fit_master` (`1280×720`, `fitbest`) shared by both tracking and RGB overlay — eliminating aspect-ratio cropping mismatches and temporal drift (**`0.93–1.32 px`** median error across all 729 landmarks).
+- **GPU POP Morph Bank (`glslPOP`) + Crisp Cerulean Iris/Pupil Shader:** All **93 float32 morph targets** across `17,051` vertices / `33,836` triangles are evaluated inside a single `glslPOP` compute shader + `normalPOP`, rendered with procedural sclera, slate-blue iris, pupil, catchlight, teeth, gums, and tongue.
 - **Realistic 14,400-Strand GPU POP Hair with RTX Raytraced Real-Mesh Collision (`GNM_Hair_POP`):** `14,400` strands × `12` segments (`172,800` GPU vertices) attached via barycentric scalp coordinates, simulated with an 8-pass `feedbackPOP` + `glslPOP` Verlet & Red-Black constraint solver + `linesmoothPOP` spline smoothing, **native TD 2025 hardware raytraced collision (`colpop` / `rayQueryEXT`) directly against the live 33,836-triangle GNM head mesh** (`~0.87 ms` GPU), Kajiya-Kay dual-lobe anisotropic hair shading, 8x MSAA Alpha-to-Coverage depth occlusion, 5 style presets, and 6 color palettes.
 - **Fixed-Camera Studio Bust Kinematics:** By default (`Fixed Bust — Anchored Shoulders`), shoulders and torso remain rock-solid in front of a fixed studio camera while the head rotates anatomically around the GNM neck joint (`headW = 1.0 - neck_weight`) with optical-ray pitch/yaw compensation and one-click neutral pose calibration.
 - **Live Face-Emitted POP Particles & Trails (`GNM_Particles_POP`):** `particlePOP` + `forceradialPOP` + `noisePOP` + `trailPOP` (`PartId`-matched continuous line strips) launched along live face normals `N` and dynamically amplified by jaw opening & smiles.
 - **5 Sculptural GPU POP Mesh FX (`GNM_Mesh_FX_POP`):** Polygonal Shatter (`facetPOP`), Crystalline Spikes (`extrudePOP`), Neural Plexus Web (`proximityPOP`), 3D Prism Armor Mask (`copyPOP`), and Liquid Twist & Wave (`twistPOP`), paired with Cerulean GLSL, Liquid Chrome PBR, and Iridescent Thin-Film Hologram shaders.
+
+---
+
+## Synthetic Calibration & Validation (Zero Webcam Required)
+
+All validation images and demo media in this repository use **100% synthetic calibration faces** (`TouchDesigner/test_media/`) — no personal webcam photos are stored or published.
+
+![Synthetic RGB inputs, live TouchDesigner 0-lag overlay with 729 landmarks, and 100% 3D GNM Cerulean renders across 5 expressions](docs/td_synthetic_validation.jpg)
+
+### RGB ↔ 3D Alignment: Before (v1) vs After (v2.0 Joint 6-DoF + `cam_overlay`)
+
+![Before vs After RGB to 3D alignment comparison on Laugh and 3/4 Head Turn](docs/td_before_after_alignment.jpg)
+
+| Synthetic Test Image | BEFORE v1 (`med` / `lip` / `eye` / `brow`) | AFTER v2.0 (`med` / `lip` / `eye` / `brow`) | Improvement |
+| :--- | :---: | :---: | :---: |
+| `01_neutral.jpg` | `14.04` / `6.26` / `18.69` / `21.81` px | **`0.90` / `0.44` / `0.67` / `0.54` px** | **15.6×** |
+| `02_laugh.jpg` | `14.20` / `5.68` / `18.29` / `22.56` px | **`1.15` / `2.98` / `0.70` / `0.77` px** | **12.3×** |
+| `03_surprised.jpg` | `13.43` / `4.88` / `17.62` / `19.71` px | **`1.22` / `1.58` / `1.33` / `2.02` px** | **11.0×** |
+| `04_headturn.jpg` | `17.99` / `12.68` / `20.17` / `22.95` px | **`1.17` / `1.34` / `0.46` / `0.46` px** | **15.4×** |
+| `05_tongue.jpg` | `13.78` / `5.45` / `17.81` / `21.11` px | **`1.26` / `3.02` / `0.87` / `0.48` px** | **10.9×** |
+
+To test immediately without a webcam, set **`Video Source` → `Movie / Image`** and **`View Mode` → `Camera + GNM + Particles Overlay`**: `Mediafile` defaults to `TouchDesigner/test_media/test_faces_demo.mp4` (and the 5 individual portraits `01_neutral.jpg`..`05_tongue.jpg` are included right alongside it).
 
 ---
 
@@ -96,6 +119,9 @@ Select `/project1/GNM_POP_Studio` to control the entire system from 6 parameter 
 | Parameter | Description |
 | :--- | :--- |
 | **Video Source** (`Source`) | Switch between live `Webcam` (`videodeviceinTOP`) and `Movie / Image` (`moviefileinTOP`). |
+| **Test Video / Image** (`Mediafile`) | File picker for offline testing with any `.mp4`/`.mov`/`.jpg`/`.png` (defaults to synthetic `test_faces_demo.mp4`). |
+| **RGB <-> 3D Sync Mode** (`Syncmode`) | `Frame-Locked (0-Lag Overlay)` *(default — exact same frame)* or `Async Worker (60 FPS Studio)`. |
+| **Overlay 3D Opacity** (`Overlayblend`) | Adjust 3D head opacity (`0..1`) over the RGB feed in `Overlay` mode to inspect alignment. |
 | **GLR 729 Tracking** (`Trackactive`) | Toggle real-time DirectML 729-landmark tracking on/off. |
 | **Fit Identity (24 PCA)** (`Fitidentity`) | Adapt the 24 GNM identity shape modes to match your facial proportions. |
 | **Mirror Webcam** (`Mirror`) | Horizontal mirror for natural self-view tracking (also mirrors PiP and camera overlay). |

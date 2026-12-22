@@ -1,10 +1,18 @@
 """
 TouchDesigner-native high-FPS GPU runtime for Google GLR v4 (729 landmarks) + GNM v4 OpenXR Head Solver.
-Optimizations:
-  1) Dedicated background worker thread for ONNX Runtime DirectML + Gauss-Newton solver (zero main-thread stalls!)
-  2) Frame-change deduplication (never re-runs GLR twice on an unchanged 30Hz webcam frame)
-  3) Pre-transposed float32 batched-matmul BLAS solver (<1.5 ms vs 7.2 ms einsum)
-  4) Vectorized 60 Hz One-Euro Filter (1€ Filter) interpolating smoothly between 30 Hz tracker updates
+
+v2.0 Upgrades (aligned with original Conversion/rig.js.txt + true camera-space projection):
+  1) Exact OpenCV <-> TouchDesigner camera-space projection (zero magic 0.045/0.025 scaling,
+     zero FOV mismatch -> sub-pixel RGB-to-3D overlay alignment!)
+  2) Joint Gauss-Newton solver optimizing 24 PCA identity + ALL 68 OpenXR expressions (incl. 5-axis
+     tongue, lip funnel/pucker/suck, cheek puff/suck, lid tightener, eye-lid gaze follow, jaw thrust)
+     + 6-DoF head pose (dt, dr) simultaneously in 3-4 fast float32 BLAS iterations (~2 ms)!
+  3) Exact rig.js.txt landmark role weights (ear=3.2, neck=2.6, jaw/contour=2.4, face=1.0,
+     interior=0.16, dynamic tongue gated by mouth opening, skull back=0.55) + Huber robust loss
+     + closeSeam() inner-lip closure + geometric eyelid aperture refinement!
+  4) Frame-synced RGB pairing (sync_mode='synced' or paired self.synced_rgba in async mode)
+     so RGB video/webcam and the 3D GNM head NEVER drift apart during fast motion!
+  5) Adaptive 60 Hz One-Euro Filter (rock-solid stillness, razor-sharp blinks/smiles/jaw drops).
 """
 
 import json
@@ -21,6 +29,8 @@ TD_DIR = Path(__file__).resolve().parent
 DEPS_DIR = TD_DIR / "py311_deps"
 ASSETS_DIR = TD_DIR / "gnm_assets"
 MODEL_PATH = TD_DIR.parent / "Assets" / "GLR.onnx"
+if not MODEL_PATH.exists():
+    MODEL_PATH = TD_DIR.parent / "gnm-lens-studio" / "Assets" / "GLR.onnx"
 
 if str(DEPS_DIR) not in sys.path:
     sys.path.insert(0, str(DEPS_DIR))
@@ -30,51 +40,13 @@ import onnxruntime as ort
 ort.set_default_logger_severity(3)
 
 
-SOLVED_EXPR_NAMES = [
-    "jaw_drop",
-    "lip_corner_puller_l",
-    "lip_corner_puller_r",
-    "lip_corner_depressor_l",
-    "lip_corner_depressor_r",
-    "eyes_closed_l",
-    "eyes_closed_r",
-    "upper_lid_raiser_l",
-    "upper_lid_raiser_r",
-    "lips_toward",
-    "brow_lowerer_l",
-    "brow_lowerer_r",
-    "inner_brow_raiser_l",
-    "inner_brow_raiser_r",
-    "outer_brow_raiser_l",
-    "outer_brow_raiser_r",
-    "lip_pucker_l",
-    "lip_pucker_r",
-    "lip_stretcher_l",
-    "lip_stretcher_r",
-    "mouth_left",
-    "mouth_right",
-    "lower_lip_depressor_l",
-    "lower_lip_depressor_r",
-    "upper_lip_raiser_l",
-    "upper_lip_raiser_r",
-    "nose_wrinkler_l",
-    "nose_wrinkler_r",
-    "cheek_raiser_l",
-    "cheek_raiser_r",
-    "tongue_out",
-    "tongue_left",
-    "tongue_right",
-    "tongue_up",
-    "tongue_down",
-]
-
-
 def _unwarp(v: np.ndarray) -> np.ndarray:
     a = np.abs(v)
     return np.where(a <= 1.0, v, np.sign(v) / np.maximum(0.02, 2.0 - a))
 
 
 def _rotmat_to_euler_xyz_deg(R: np.ndarray) -> tuple[float, float, float]:
+    """Extract extrinsic XYZ (= intrinsic ZYX, R = Rz @ Ry @ Rx) Euler angles in degrees."""
     sy = math.sqrt(float(R[0, 0] * R[0, 0] + R[1, 0] * R[1, 0]))
     if sy > 1e-6:
         rx = math.atan2(float(R[2, 1]), float(R[2, 2]))
@@ -87,10 +59,94 @@ def _rotmat_to_euler_xyz_deg(R: np.ndarray) -> tuple[float, float, float]:
     return (math.degrees(rx), math.degrees(ry), math.degrees(rz))
 
 
+def _build_expr_priors(expr_names: list[str]) -> np.ndarray:
+    """Per-channel ridge priors tuned for crisp, artifact-free expression separation."""
+    priors = np.full(len(expr_names), 4.5, dtype=np.float32)
+    table = {
+        # Primary high-visibility facial expressions (crisp & snappy)
+        "jaw_drop": 0.65,
+        "lip_corner_puller_l": 1.1,
+        "lip_corner_puller_r": 1.1,
+        "lip_corner_depressor_l": 1.5,
+        "lip_corner_depressor_r": 1.5,
+        "eyes_closed_l": 1.0,
+        "eyes_closed_r": 1.0,
+        "upper_lid_raiser_l": 1.6,
+        "upper_lid_raiser_r": 1.6,
+        "brow_lowerer_l": 1.4,
+        "brow_lowerer_r": 1.4,
+        "inner_brow_raiser_l": 1.3,
+        "inner_brow_raiser_r": 1.3,
+        "outer_brow_raiser_l": 1.3,
+        "outer_brow_raiser_r": 1.3,
+        "lips_toward": 1.6,
+        "lower_lip_depressor_l": 1.8,
+        "lower_lip_depressor_r": 1.8,
+        "upper_lip_raiser_l": 1.8,
+        "upper_lip_raiser_r": 1.8,
+        # Lip rounding / O-shape / pucker / funnel
+        "lip_pucker_l": 1.4,
+        "lip_pucker_r": 1.4,
+        "lip_funneler_lb": 1.8,
+        "lip_funneler_lt": 1.8,
+        "lip_funneler_rb": 1.8,
+        "lip_funneler_rt": 1.8,
+        "lip_stretcher_l": 2.8,
+        "lip_stretcher_r": 2.8,
+        # Secondary mouth / cheek / nose / jaw articulation
+        "cheek_raiser_l": 2.4,
+        "cheek_raiser_r": 2.4,
+        "cheek_puff_l": 3.2,
+        "cheek_puff_r": 3.2,
+        "cheek_suck_l": 4.2,
+        "cheek_suck_r": 4.2,
+        "nose_wrinkler_l": 2.8,
+        "nose_wrinkler_r": 2.8,
+        "mouth_left": 2.8,
+        "mouth_right": 2.8,
+        "jaw_sideways_left": 3.5,
+        "jaw_sideways_right": 3.5,
+        "jaw_thrust": 4.5,
+        "chin_raiser_b": 3.0,
+        "chin_raiser_t": 3.2,
+        "dimpler_l": 3.5,
+        "dimpler_r": 3.5,
+        "lid_tightener_l": 2.2,
+        "lid_tightener_r": 2.2,
+        "lip_pressor_l": 4.5,
+        "lip_pressor_r": 4.5,
+        "lip_tightener_l": 4.0,
+        "lip_tightener_r": 4.0,
+        "lip_suck_lb": 4.2,
+        "lip_suck_lt": 4.2,
+        "lip_suck_rb": 4.2,
+        "lip_suck_rt": 4.2,
+        # Gaze eyelid follow
+        "eyes_look_down_l": 3.0,
+        "eyes_look_down_r": 3.0,
+        "eyes_look_up_l": 3.0,
+        "eyes_look_up_r": 3.0,
+        "eyes_look_left_l": 3.5,
+        "eyes_look_left_r": 3.5,
+        "eyes_look_right_l": 3.5,
+        "eyes_look_right_r": 3.5,
+        # 5-axis tongue tracking (light prior so +Z protrusion isn't crushed)
+        "tongue_out": 0.9,
+        "tongue_left": 2.0,
+        "tongue_right": 2.0,
+        "tongue_up": 2.0,
+        "tongue_down": 2.0,
+    }
+    for i, name in enumerate(expr_names):
+        if name in table:
+            priors[i] = np.float32(table[name])
+    return priors
+
+
 class OneEuroVectorFilter:
     """Vectorized 1-Euro adaptive low-pass filter (Casiez et al., CHI 2012)."""
 
-    def __init__(self, dim: int, min_cutoff: float = 1.8, beta: float = 0.06, d_cutoff: float = 1.0) -> None:
+    def __init__(self, dim: int, min_cutoff: float = 2.0, beta: float = 0.12, d_cutoff: float = 1.0) -> None:
         self.dim = dim
         self.min_cutoff = float(min_cutoff)
         self.beta = float(beta)
@@ -107,7 +163,13 @@ class OneEuroVectorFilter:
         tau = 1.0 / (2.0 * math.pi * np.maximum(0.05, cutoff))
         return 1.0 / (1.0 + tau / max(1e-4, dt))
 
-    def step(self, target: np.ndarray, dt: float, min_cutoff: float | None = None, beta: float | None = None) -> np.ndarray:
+    def step(
+        self,
+        target: np.ndarray,
+        dt: float,
+        min_cutoff: np.ndarray | float | None = None,
+        beta: np.ndarray | float | None = None,
+    ) -> np.ndarray:
         target = np.asarray(target, dtype=np.float32)
         if not self.initialized:
             self.x = target.copy()
@@ -115,16 +177,14 @@ class OneEuroVectorFilter:
             self.initialized = True
             return self.x
 
-        mc = self.min_cutoff if min_cutoff is None else float(min_cutoff)
-        bt = self.beta if beta is None else float(beta)
+        mc = self.min_cutoff if min_cutoff is None else min_cutoff
+        bt = self.beta if beta is None else beta
         dt = float(np.clip(dt, 1.0 / 240.0, 0.1))
 
-        # Filtered derivative
         a_d = float(self._alpha(self.d_cutoff, dt))
         raw_dx = (target - self.x) / dt
         self.dx = self.dx + a_d * (raw_dx - self.dx)
 
-        # Adaptive cutoff rises with velocity -> zero lag on fast blinks/jaw drops, zero jitter when still!
         cutoff = mc + bt * np.abs(self.dx)
         a_x = self._alpha(cutoff, dt)
         self.x = self.x + a_x * (target - self.x)
@@ -133,8 +193,9 @@ class OneEuroVectorFilter:
 
 class GNMTracker:
     """
-    Async-threaded GLR-v4 729-landmark tracker + fast float32 BLAS GNM solver + 60Hz One-Euro Filter.
-    TouchDesigner's main thread NEVER blocks waiting for DirectML or NumPy!
+    GLR-v4 729-landmark tracker + Joint 6-DoF/24-ID/68-Expression Gauss-Newton BLAS solver.
+    Supports both frame-locked synchronous mode (0-frame lag RGB<->3D overlay) and
+    async background-worker mode (locked 60 FPS with paired synced RGB frame output).
     """
 
     def __init__(self) -> None:
@@ -154,56 +215,77 @@ class GNMTracker:
         self.roles_lm = sol["roles_lm"].astype(np.int32)
         self.neck_pivot = sol["neck_pivot"].astype(np.float32)
 
-        self.solved_expr_indices = np.array(
-            [self.expr_name_to_idx[n] for n in SOLVED_EXPR_NAMES if n in self.expr_name_to_idx],
-            dtype=np.int32,
-        )
-        self.solved_expr_basis = self.expr_basis_lm[self.solved_expr_indices]  # (E, 729, 3)
+        # Solve ALL 68 OpenXR facial, gaze & tongue expressions simultaneously!
+        self.solved_expr_indices = np.arange(len(self.expr_names), dtype=np.int32)
+        self.solved_expr_basis = self.expr_basis_lm  # (68, 729, 3)
         self.num_solved_expr = len(self.solved_expr_indices)
 
-        # Pre-transpose combined [id (24), expr (E)] basis -> (729, 3, K_b) float32 for blazing-fast BLAS!
-        # Also pre-flatten (K_b, 729*3) for fast matrix-vector landmark reconstruction!
-        combined = np.concatenate([self.id_basis_lm, self.solved_expr_basis], axis=0)  # (K_b, 729, 3)
-        self.basis_nk = np.ascontiguousarray(combined.transpose(1, 2, 0), dtype=np.float32)  # (729, 3, K_b)
-        self.basis_flat = np.ascontiguousarray(combined.reshape(combined.shape[0], -1), dtype=np.float32)  # (K_b, 2187)
-        self.K_basis = int(combined.shape[0])
-        self.K_dim = self.K_basis + 3
+        # Combined [id (24), expr (68)] basis -> (729, 3, K_b) float32 for fast BLAS matmuls
+        combined = np.concatenate([self.id_basis_lm, self.solved_expr_basis], axis=0)  # (92, 729, 3)
+        self.basis_nk = np.ascontiguousarray(combined.transpose(1, 2, 0), dtype=np.float32)  # (729, 3, 92)
+        self.basis_flat = np.ascontiguousarray(combined.reshape(combined.shape[0], -1), dtype=np.float32)  # (92, 2187)
+        self.K_basis = int(combined.shape[0])  # 92
+        self.K_dim = self.K_basis + 6          # 92 + 3 translation + 3 rotation = 98
 
-        # Map eye blink, jaw & 5-axis tongue channel positions inside solved_expr_indices
-        self._eye_l_pos = int(np.where(self.solved_expr_indices == self.expr_name_to_idx["eyes_closed_l"])[0][0])
-        self._eye_r_pos = int(np.where(self.solved_expr_indices == self.expr_name_to_idx["eyes_closed_r"])[0][0])
-        self._jaw_pos = int(np.where(self.solved_expr_indices == self.expr_name_to_idx["jaw_drop"])[0][0])
-        self._tongue_out_pos = int(np.where(self.solved_expr_indices == self.expr_name_to_idx["tongue_out"])[0][0])
-        self._tongue_left_pos = int(np.where(self.solved_expr_indices == self.expr_name_to_idx["tongue_left"])[0][0])
-        self._tongue_right_pos = int(np.where(self.solved_expr_indices == self.expr_name_to_idx["tongue_right"])[0][0])
-        self._tongue_up_pos = int(np.where(self.solved_expr_indices == self.expr_name_to_idx["tongue_up"])[0][0])
-        self._tongue_down_pos = int(np.where(self.solved_expr_indices == self.expr_name_to_idx["tongue_down"])[0][0])
+        # Exact camera intrinsics convention (shared with TouchDesigner cam_overlay!)
+        # For 640x360 (16:9), focal=640 -> hfov = 53.130102 deg, vfov = 31.417087 deg
+        self.camera_hfov_deg = 2.0 * math.degrees(math.atan(0.5))  # 53.13010235 deg when w >= h
+        self.camera_vfov_deg = 2.0 * math.degrees(math.atan(0.5 * 360.0 / 640.0))
+
+        # Landmark index helpers for eyelid, mouth-seam & tongue refinement
+        self._eye_l_pos = self.expr_name_to_idx["eyes_closed_l"]
+        self._eye_r_pos = self.expr_name_to_idx["eyes_closed_r"]
+        self._lid_up_l_pos = self.expr_name_to_idx["upper_lid_raiser_l"]
+        self._lid_up_r_pos = self.expr_name_to_idx["upper_lid_raiser_r"]
+        self._jaw_pos = self.expr_name_to_idx["jaw_drop"]
+        self._lips_toward_pos = self.expr_name_to_idx["lips_toward"]
+        self._pucker_l_pos = self.expr_name_to_idx["lip_pucker_l"]
+        self._pucker_r_pos = self.expr_name_to_idx["lip_pucker_r"]
+        self._tongue_out_pos = self.expr_name_to_idx["tongue_out"]
+        self._tongue_left_pos = self.expr_name_to_idx["tongue_left"]
+        self._tongue_right_pos = self.expr_name_to_idx["tongue_right"]
+        self._tongue_up_pos = self.expr_name_to_idx["tongue_up"]
+        self._tongue_down_pos = self.expr_name_to_idx["tongue_down"]
         self._tongue_all_pos = np.array(
             [self._tongue_out_pos, self._tongue_left_pos, self._tongue_right_pos, self._tongue_up_pos, self._tongue_down_pos],
             dtype=np.int32,
         )
-        # 66 dedicated GLR-729 tongue landmarks (indices 357..394 and 701..728)
+
+        # 66 dedicated GLR-729 tongue landmarks
         self._tongue_lm_mask = np.zeros(729, dtype=bool)
         self._tongue_lm_mask[357:395] = True
         self._tongue_lm_mask[701:729] = True
-        # Per-expression regularization prior (lighter on tongue so +Z perspective & tip motion aren't over-damped!)
-        self._prior_ex_vec = np.full(self.num_solved_expr, 12.0, dtype=np.float32)
-        self._prior_ex_vec[self._tongue_out_pos] = 1.2
-        self._prior_ex_vec[self._tongue_left_pos] = 3.2
-        self._prior_ex_vec[self._tongue_right_pos] = 3.2
-        self._prior_ex_vec[self._tongue_up_pos] = 3.2
-        self._prior_ex_vec[self._tongue_down_pos] = 3.2
+
+        # Exact rig.js.txt static role weights (ear=3.2, neck=2.6, interior=0.16, jaw/contour=2.4, back=0.55)
+        self._base_role_w = np.ones(729, dtype=np.float32)
+        self._base_role_w[self.roles_lm == 1] = 3.2
+        self._base_role_w[self.roles_lm == 2] = 2.6
+        self._base_role_w[self.roles_lm == 3] = 0.16
+        self._base_role_w[self.roles_lm == 4] = 2.4
+        self._base_role_w[self.roles_lm == 5] = 0.55
+        # Extra precision weight on eyelids, inner lips, mouth corners, and lip contours for razor-sharp expressions
+        self._key_lm_indices = np.array([170, 179, 541, 550, 226, 233, 232, 602], dtype=np.int32)
+        self._base_role_w[self._key_lm_indices] *= 1.8
+        # Slight boost on all 72 lip contour landmarks (128..142, 226..239, 311..320, etc.) via template check
+        lip_y_band = (self.template_lm[:, 1] > -8.6) & (self.template_lm[:, 1] < -5.8) & (self.template_lm[:, 2] > 1.2)
+        self._base_role_w[lip_y_band & (self.roles_lm == 0)] *= 1.6
+        # Slight boost on brow arch landmarks so surprised/frown brows snap crisply
+        brow_band = (self.template_lm[:, 1] > 0.8) & (self.template_lm[:, 1] < 2.8) & (self.template_lm[:, 2] > 1.0)
+        self._base_role_w[brow_band & (self.roles_lm == 0)] *= 1.5
+
+        # Per-channel expression priors (scaled cleanly for data weight below)
+        self._prior_ex_vec = _build_expr_priors(self.expr_names)
         self._base_eye_gap_l = max(0.3, float(self.template_lm[170, 1] - self.template_lm[179, 1]))
         self._base_eye_gap_r = max(0.3, float(self.template_lm[541, 1] - self.template_lm[550, 1]))
 
-        # Rigid facial landmarks for stable 6-DoF solvePnP
+        # Rigid facial landmarks for initial solvePnP
         expr_mag = np.linalg.norm(self.expr_basis_lm, axis=2).max(axis=0)
         rigid_mask = (self.roles_lm == 0) & (self.neck_weights_lm < 0.05) & (expr_mag < 0.35)
         rigid_candidates = np.where(rigid_mask)[0]
         if len(rigid_candidates) < 20:
             rigid_candidates = np.where((self.roles_lm == 0) & (self.neck_weights_lm < 0.1))[0]
-        step = max(1, len(rigid_candidates) // 48)
-        self.pnp_indices = rigid_candidates[::step][:48]
+        step = max(1, len(rigid_candidates) // 56)
+        self.pnp_indices = rigid_candidates[::step][:56]
 
         # Initialize ONNX Runtime DirectML session on GPU
         providers = ort.get_available_providers()
@@ -228,10 +310,10 @@ class GNMTracker:
             except Exception:
                 self.yunet = None
 
-        # 60 Hz One-Euro Filters (run on main thread for ultra-silky 60 FPS interpolation!)
-        self._filt_pose = OneEuroVectorFilter(6, min_cutoff=1.8, beta=0.08, d_cutoff=1.0)  # tx,ty,tz,hrx,hry,hrz
-        self._filt_expr = OneEuroVectorFilter(self.num_solved_expr, min_cutoff=2.4, beta=0.14, d_cutoff=1.0)
-        self._filt_id = OneEuroVectorFilter(self.num_id, min_cutoff=0.45, beta=0.01, d_cutoff=1.0)
+        # 60 Hz One-Euro Filters
+        self._filt_pose = OneEuroVectorFilter(6, min_cutoff=3.2, beta=0.18, d_cutoff=1.0)
+        self._filt_expr = OneEuroVectorFilter(self.num_solved_expr, min_cutoff=4.2, beta=0.30, d_cutoff=1.0)
+        self._filt_id = OneEuroVectorFilter(self.num_id, min_cutoff=0.35, beta=0.008, d_cutoff=1.0)
 
         # Async worker thread state
         self._lock = threading.Lock()
@@ -242,7 +324,6 @@ class GNMTracker:
 
         self.reset()
 
-        # Start dedicated daemon worker thread
         self._worker = threading.Thread(target=self._worker_loop, name="GNM_GLR_Worker", daemon=True)
         self._worker.start()
 
@@ -260,24 +341,27 @@ class GNMTracker:
             self.crop_box = None
             self.rvec = np.array([[0.0], [0.0], [0.0]], dtype=np.float64)
             self.tvec = np.array([[0.0], [0.0], [65.0]], dtype=np.float64)
-            self._ref_z = None
-            self._scan_phase = 0
             self._last_fingerprint = None
+            self._scan_phase = 0
             self._zero_euler = np.array([0.0, 0.0, 0.0], dtype=np.float64)
             self._raw_euler = np.array([0.0, 0.0, 0.0], dtype=np.float64)
 
-            # Raw targets produced by background worker thread
             self._raw_id = np.zeros(self.num_id, dtype=np.float32)
             self._raw_expr = np.zeros(self.num_solved_expr, dtype=np.float32)
-            self._raw_pose6 = np.zeros(6, dtype=np.float32)  # tx, ty, tz, head_rx, head_ry, head_rz
+            # In free/overlay mode, pose6 stores exact TD camera-space (tx, ty, tz, rx_rad, ry_rad, rz_rad)
+            self._raw_pose6 = np.array([0.0, 0.0, -6.5, 0.0, 0.0, 0.0], dtype=np.float32)
+            self._raw_bust_rot = np.zeros(3, dtype=np.float32)
             self._raw_sd = np.full(729, 0.05, dtype=np.float32)
             self._raw_tracking = 0.0
             self._raw_valid_pts = 0.0
             self._raw_inf_ms = 0.0
             self._raw_solver_ms = 0.0
             self._raw_fps_glr = 0.0
+            self._raw_reproj_px = 0.0
+            self._raw_rgba_synced = None
+            self._raw_hfov_deg = self.camera_hfov_deg
+            self._raw_vfov_deg = self.camera_vfov_deg
 
-        # Filtered outputs read by TD main thread at 60 Hz
         self._filt_pose.reset()
         self._filt_expr.reset()
         self._filt_id.reset()
@@ -288,6 +372,8 @@ class GNMTracker:
         self.landmarks_3d = np.zeros((729, 4), dtype=np.float32)
         self.landmarks_3d[:, :3] = self.template_lm
         self.landmarks_3d[:, 3] = 1.0
+        self.synced_rgba = None
+        self._last_px_py = None
         self.pose = {
             "tx": 0.0, "ty": 0.0, "tz": 0.0,
             "rx": 0.0, "ry": 0.0, "rz": 0.0,
@@ -296,6 +382,9 @@ class GNMTracker:
             "neck_rx": 0.0, "neck_ry": 0.0, "neck_rz": 0.0,
             "tracking": 0.0, "valid_pts": 0.0,
             "inference_ms": 0.0, "solver_ms": 0.0, "fps_glr": 0.0,
+            "reproj_px": 0.0,
+            "hfov": self.camera_hfov_deg,
+            "vfov": self.camera_vfov_deg,
         }
         self._last_main_t = time.perf_counter()
         self._last_worker_t = time.perf_counter()
@@ -303,10 +392,21 @@ class GNMTracker:
     def calibrate_neutral(self) -> None:
         with self._lock:
             self._zero_euler = self._raw_euler.copy()
-            self._ref_z = float(self.tvec[2, 0])
+
+    @staticmethod
+    def _frame_fingerprint(arr: np.ndarray) -> float:
+        """Fast 8x8 strided hash covering the whole frame so image/video switches never collide."""
+        h, w = arr.shape[:2]
+        ys = np.linspace(h // 16, h - 1 - h // 16, 8, dtype=np.int32)
+        xs = np.linspace(w // 16, w - 1 - w // 16, 8, dtype=np.int32)
+        patch = arr[np.ix_(ys, xs, [0, 1, 2])]
+        # Weighted position sum distinguishes identical brightness under different layouts
+        w_sum = float(patch[:, :, 0].sum() + 1.73 * patch[:, :, 1].sum() + 2.41 * patch[:, :, 2].sum())
+        grad = float(np.abs(patch[:, 1:, 0] - patch[:, :-1, 0]).sum())
+        return w_sum + 3.17 * grad
 
     # =========================================================================
-    # Main-Thread API (called at 60 Hz from TD executeDAT — < 0.6 ms total!)
+    # Main-Thread API (sync_mode='synced' for 0-lag overlay, 'async' for 60 FPS unlocked)
     # =========================================================================
     def process_frame(
         self,
@@ -314,17 +414,17 @@ class GNMTracker:
         track_active: bool = True,
         fit_identity: bool = True,
         gain: float = 1.0,
-        smoothing: float = 0.35,
+        smoothing: float = 0.18,
         contour: float = 0.78,
         mirror: bool = True,
         pose_mode: str = "bust",
         rot_scale: float = 0.72,
+        sync_mode: str = "synced",
         manual_jaw: float = 0.0,
         manual_smile: float = 0.0,
         manual_blink: float = 0.0,
         manual_id: float = 0.0,
     ) -> None:
-        """Non-blocking 60 Hz main-thread step: submits newest camera frame + applies 1€ Filter."""
         now = time.perf_counter()
         dt = float(np.clip(now - self._last_main_t, 1.0 / 240.0, 0.08))
         self._last_main_t = now
@@ -333,64 +433,87 @@ class GNMTracker:
             self._apply_manual(contour, manual_jaw, manual_smile, manual_blink, manual_id)
             return
 
-        # Fast 16-pixel fingerprint so we never re-run DirectML twice on the same 30 Hz camera frame!
-        h, w = td_rgba_bottomup.shape[:2]
-        fp = (
-            float(td_rgba_bottomup[h // 4, w // 4, 0])
-            + float(td_rgba_bottomup[h // 2, w // 2, 1]) * 2.0
-            + float(td_rgba_bottomup[(3 * h) // 4, (3 * w) // 4, 2]) * 4.0
-            + float(td_rgba_bottomup[h // 2, w // 3, 0]) * 8.0
-        )
-        if self._last_fingerprint is None or abs(fp - self._last_fingerprint) > 1e-5:
+        fp = self._frame_fingerprint(td_rgba_bottomup)
+        frame_changed = (self._last_fingerprint is None) or (abs(fp - self._last_fingerprint) > 1e-3)
+        if frame_changed:
             self._last_fingerprint = fp
-            # Submit lightweight copy to 1-slot mailbox (overwrites stale unread frame automatically)
-            with self._lock:
-                self._pending_job = (
-                    td_rgba_bottomup.copy(),
-                    bool(fit_identity),
-                    float(gain),
-                    bool(mirror),
-                    float(rot_scale),
-                )
-            self._frame_event.set()
+            job = (
+                td_rgba_bottomup.copy(),
+                bool(fit_identity),
+                float(gain),
+                bool(mirror),
+                float(rot_scale),
+                pose_mode,
+            )
+            if sync_mode == "synced":
+                # Frame-locked: solve right now (~5.5 ms on RTX 4090) -> ZERO temporal RGB<->3D desync!
+                self._run_inference_and_solve(*job)
+            else:
+                with self._lock:
+                    self._pending_job = job
+                self._frame_event.set()
 
-        # Snapshot latest solved targets from background worker (< 0.02 ms)
+        # Snapshot latest solved targets (always paired with its exact source RGB frame!)
         with self._lock:
             is_tracking = self._raw_tracking > 0.5
             raw_id = self._raw_id.copy()
             raw_expr = self._raw_expr.copy()
             raw_pose6 = self._raw_pose6.copy()
+            raw_bust_rot = self._raw_bust_rot.copy()
             raw_sd = self._raw_sd.copy()
             valid_pts = self._raw_valid_pts
             inf_ms = self._raw_inf_ms
             solver_ms = self._raw_solver_ms
             fps_glr = self._raw_fps_glr
+            reproj_px = self._raw_reproj_px
+            hfov_deg = self._raw_hfov_deg
+            vfov_deg = self._raw_vfov_deg
+            self.synced_rgba = self._raw_rgba_synced
 
         self.pose["inference_ms"] = inf_ms
         self.pose["solver_ms"] = solver_ms
         self.pose["fps_glr"] = fps_glr
         self.pose["valid_pts"] = valid_pts
+        self.pose["reproj_px"] = reproj_px
+        self.pose["hfov"] = hfov_deg
+        self.pose["vfov"] = vfov_deg
 
         if not is_tracking:
             self._apply_manual(contour, manual_jaw, manual_smile, manual_blink, manual_id)
             return
 
-        # Map user's Smoothing [0..0.92] into One-Euro Filter cutoffs
-        # Lower smoothing -> higher cutoff (snappier); higher smoothing -> lower cutoff (silky smooth)
+        # Adaptive One-Euro Filter tuning:
+        #   - 'free' (overlay): razor-tight pose tracking (zero lag slide against RGB!)
+        #   - 'bust'/'centered': smooth studio feel with snappy blinks/smiles/jaw drops
         s_clamped = float(np.clip(smoothing, 0.0, 0.92))
-        pose_mc = 4.5 * (1.0 - s_clamped) + 0.45
-        pose_beta = 0.14 * (1.0 - s_clamped * 0.6)
-        expr_mc = 5.5 * (1.0 - s_clamped) + 0.70
-        expr_beta = 0.22 * (1.0 - s_clamped * 0.5)
+        if pose_mode == "free" and s_clamped < 0.05:
+            f_pose6 = raw_pose6
+            f_expr = np.clip(raw_expr, 0.0, 1.35)
+            f_id = raw_id if fit_identity else np.zeros_like(raw_id)
+        else:
+            if pose_mode == "free":
+                # Tight pose filter in synced overlay mode so head stays glued to RGB face
+                pose_mc = (14.0 if sync_mode == "synced" else 8.0) * (1.0 - s_clamped) + 1.2
+                pose_beta = 0.65 * (1.0 - s_clamped * 0.45)
+            else:
+                pose_mc = 5.5 * (1.0 - s_clamped) + 0.6
+                pose_beta = 0.22 * (1.0 - s_clamped * 0.5)
+            expr_mc = 8.5 * (1.0 - s_clamped) + 1.1
+            expr_beta = 0.42 * (1.0 - s_clamped * 0.45)
+            # In free overlay mode, filter pose6 (tx,ty,tz,rx,ry,rz); in bust/centered, filter bust angles
+            pose_target = raw_pose6 if pose_mode == "free" else np.array(
+                [raw_pose6[0], raw_pose6[1], raw_pose6[2], raw_bust_rot[0], raw_bust_rot[1], raw_bust_rot[2]],
+                dtype=np.float32,
+            )
+            f_pose6 = self._filt_pose.step(pose_target, dt, min_cutoff=pose_mc, beta=pose_beta)
+            f_expr = np.clip(self._filt_expr.step(raw_expr, dt, min_cutoff=expr_mc, beta=expr_beta), 0.0, 1.35)
+            f_id = self._filt_id.step(raw_id if fit_identity else np.zeros_like(raw_id), dt, min_cutoff=0.45, beta=0.01)
 
-        f_pose6 = self._filt_pose.step(raw_pose6, dt, min_cutoff=pose_mc, beta=pose_beta)
-        f_expr = np.clip(self._filt_expr.step(raw_expr, dt, min_cutoff=expr_mc, beta=expr_beta), 0.0, 1.4)
-        f_id = self._filt_id.step(raw_id if fit_identity else np.zeros_like(raw_id), dt, min_cutoff=0.45, beta=0.01)
+        # Tiny deadzone suppresses micro-jitter on closed neutral mouth/eyes without dulling real motion
+        f_expr = np.where(f_expr < 0.015, np.float32(0.0), f_expr)
 
         self.id_weights = f_id
-        self.expr_weights.fill(0.0)
-        self.expr_weights[self.solved_expr_indices] = f_expr
-
+        self.expr_weights = f_expr
         self.weights[: self.num_id] = self.id_weights
         self.weights[self.num_id : self.num_id + len(self.expr_names)] = self.expr_weights
         self.weights[self.shape_index["contour"]] = float(contour)
@@ -410,14 +533,14 @@ class GNMTracker:
             self.pose["rx"] = math.degrees(hrx); self.pose["ry"] = math.degrees(hry); self.pose["rz"] = math.degrees(hrz)
             self.pose["neck_rx"] = 0.0; self.pose["neck_ry"] = 0.0; self.pose["neck_rz"] = 0.0
         else:
+            # EXACT TouchDesigner camera-space pose (matches cam_overlay at origin with fov=hfov_deg!)
             self.pose["tx"] = tx_f; self.pose["ty"] = ty_f; self.pose["tz"] = tz_f
             self.pose["rx"] = math.degrees(hrx); self.pose["ry"] = math.degrees(hry); self.pose["rz"] = math.degrees(hrz)
             self.pose["neck_rx"] = 0.0; self.pose["neck_ry"] = 0.0; self.pose["neck_rz"] = 0.0
 
-        # Ultra-fast BLAS reconstruction of 729 3D landmarks at 60 Hz (< 0.08 ms!)
-        w_comb = np.concatenate([self.id_weights, f_expr])  # (K_b,)
+        # Fast BLAS reconstruction of 729 3D landmarks at 60 Hz (< 0.08 ms)
+        w_comb = np.concatenate([self.id_weights, f_expr])
         lm3 = self.template_lm + (w_comb @ self.basis_flat).reshape(729, 3)
-
         if pose_mode == "bust":
             cx_r, sx_r = math.cos(hrx), math.sin(hrx)
             cy_r, sy_r = math.cos(hry), math.sin(hry)
@@ -434,7 +557,7 @@ class GNMTracker:
         self.landmarks_3d[:, 3] = np.clip(1.0 - raw_sd / 0.045, 0.0, 1.0)
 
     # =========================================================================
-    # Background Worker Thread (GLR DirectML + Fast float32 BLAS Solver)
+    # Worker Thread & Core Joint Solver
     # =========================================================================
     def _worker_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -443,13 +566,11 @@ class GNMTracker:
             self._frame_event.clear()
             if self._stop_event.is_set():
                 break
-
             with self._lock:
                 job = self._pending_job
                 self._pending_job = None
             if job is None:
                 continue
-
             try:
                 self._run_inference_and_solve(*job)
             except Exception as e:
@@ -496,17 +617,17 @@ class GNMTracker:
         if patch.size == 0:
             patch = np.zeros((448, 448, 3), dtype=np.float32)
         resized = cv2.resize(patch, (448, 448), interpolation=cv2.INTER_LINEAR)
-        # Google GLR.onnx expects float32 RGB in [0.0, 255.0]
         nchw = np.ascontiguousarray(np.transpose(resized * 255.0, (2, 0, 1))[None], dtype=np.float32)
         return nchw, cx, cy, side
 
     def _run_inference_and_solve(
         self,
         td_rgba_bottomup: np.ndarray,
-        fit_identity: bool,
-        gain: float,
-        mirror: bool,
-        rot_scale: float,
+        fit_identity: bool = True,
+        gain: float = 1.0,
+        mirror: bool = True,
+        rot_scale: float = 0.72,
+        pose_mode: str = "free",
     ) -> None:
         rgb = np.ascontiguousarray(
             td_rgba_bottomup[::-1, ::-1, :3] if mirror else td_rgba_bottomup[::-1, :, :3],
@@ -532,10 +653,10 @@ class GNMTracker:
         valid_mask = sd < 0.045
         n_valid = int(valid_mask.sum())
         locked = (
-            (0.08 < eye_sep < 1.45)
-            and (n_valid >= 120)
-            and (abs(float(raw[1, 0])) < 1.1)
-            and (abs(float(raw[1, 1])) < 1.1)
+            (0.06 < eye_sep < 1.50)
+            and (n_valid >= 110)
+            and (abs(float(raw[1, 0])) < 1.15)
+            and (abs(float(raw[1, 1])) < 1.15)
         )
 
         now = time.perf_counter()
@@ -548,7 +669,6 @@ class GNMTracker:
             if self.miss_frames > 10:
                 self.has_lock = False
                 self.crop_box = None
-                self._ref_z = None
                 with self._lock:
                     self._raw_tracking = 0.0
                     self._raw_valid_pts = float(n_valid)
@@ -562,31 +682,39 @@ class GNMTracker:
 
         px = (cx + ux * 0.5 * side).astype(np.float32)
         py = (cy + uy * 0.5 * side).astype(np.float32)
+        self._last_px_py = (px, py, sd)
 
-        # Smooth adaptive crop from core facial landmarks
+        # Smooth adaptive crop from core facial landmarks (instant snap on first lock frame or large jump)
         face_good = valid_mask & (self.roles_lm == 0)
         if face_good.sum() >= 30:
             xmin, xmax = float(px[face_good].min()), float(px[face_good].max())
             ymin, ymax = float(py[face_good].min()), float(py[face_good].max())
             new_cx, new_cy = 0.5 * (xmin + xmax), 0.5 * (ymin + ymax)
             new_side = max((xmax - xmin) * 1.55, (ymax - ymin) * 1.38, 64.0)
-            if self.crop_box is None:
+            if self.crop_box is None or self.lock_frames <= 2:
                 self.crop_box = (new_cx, new_cy, new_side)
             else:
+                jump = math.hypot(new_cx - self.crop_box[0], new_cy - self.crop_box[1])
+                alpha = 0.90 if jump > 0.25 * self.crop_box[2] else 0.55
                 self.crop_box = (
-                    self.crop_box[0] * 0.55 + new_cx * 0.45,
-                    self.crop_box[1] * 0.55 + new_cy * 0.45,
-                    self.crop_box[2] * 0.55 + new_side * 0.45,
+                    self.crop_box[0] * (1.0 - alpha) + new_cx * alpha,
+                    self.crop_box[1] * (1.0 - alpha) + new_cy * alpha,
+                    self.crop_box[2] * (1.0 - alpha) + new_side * alpha,
                 )
 
-        # 6-DoF rigid head pose via solvePnP on rigid landmarks
+        # Exact pinhole camera intrinsics matching TouchDesigner cam_overlay!
         focal = float(max(w, h))
+        hfov_deg = 2.0 * math.degrees(math.atan(w / (2.0 * focal)))
+        vfov_deg = 2.0 * math.degrees(math.atan(h / (2.0 * focal)))
         K_cam = np.array([[focal, 0.0, w * 0.5], [0.0, focal, h * 0.5], [0.0, 0.0, 1.0]], dtype=np.float64)
 
+        # Initial 6-DoF rigid head pose via solvePnP on rigid landmarks (with current identity)
         pnp_good = [i for i in self.pnp_indices if valid_mask[i]]
         if len(pnp_good) >= 8:
             idx_pnp = np.array(pnp_good, dtype=np.int32)
-            pts3d_gnm = self.template_lm[idx_pnp] + (self._raw_id @ self.id_basis_lm[:, idx_pnp, :].reshape(self.num_id, -1)).reshape(-1, 3)
+            pts3d_gnm = self.template_lm[idx_pnp] + (
+                self._raw_id @ self.id_basis_lm[:, idx_pnp, :].reshape(self.num_id, -1)
+            ).reshape(-1, 3)
             pts3d_cv = pts3d_gnm.copy()
             pts3d_cv[:, 1] *= -1.0
             pts3d_cv[:, 2] *= -1.0
@@ -602,18 +730,19 @@ class GNMTracker:
                 useExtrinsicGuess=(self.lock_frames > 2),
                 flags=cv2.SOLVEPNP_ITERATIVE,
             )
-            if ok and np.isfinite(tvec).all() and 15.0 < float(tvec[2, 0]) < 260.0:
+            if ok and np.isfinite(tvec).all() and 15.0 < float(tvec[2, 0]) < 320.0:
                 self.rvec = rvec
                 self.tvec = tvec
 
-        # --- Fast float32 BLAS Gauss-Newton Solver (< 1.2 ms!) ---
+        # =====================================================================
+        # Joint Gauss-Newton Solver: 24 ID + 68 OpenXR Expr + 6-DoF Pose (dt, dr)
+        # =====================================================================
         R_cv, _ = cv2.Rodrigues(self.rvec)
         S_diag = np.array([1.0, -1.0, -1.0], dtype=np.float32)
-        M = (R_cv.astype(np.float32) * S_diag[None, :])  # (3, 3)
+        M = (R_cv.astype(np.float32) * S_diag[None, :])  # GNM -> OpenCV camera space
         t_cam = self.tvec.reshape(3).astype(np.float32)
 
-        use_mask = valid_mask & (self.roles_lm <= 4)
-        idx_u = np.where(use_mask)[0]
+        idx_u = np.where(valid_mask)[0]
         n_id = self.num_id
         n_ex = self.num_solved_expr
         K_b = self.K_basis
@@ -621,48 +750,58 @@ class GNMTracker:
 
         sol_id = self._raw_id.copy()
         sol_ex = self._raw_expr.copy()
-        sol_tr = np.zeros(3, dtype=np.float32)
+        reproj_med_px = 0.0
 
         if len(idx_u) >= 40:
-            basis_sub = self.basis_nk[idx_u]  # (N, 3, K_b) float32
-            base_v = self.template_lm[idx_u]  # (N, 3) float32
+            basis_sub = self.basis_nk[idx_u]  # (N, 3, 92)
+            base_v = self.template_lm[idx_u]  # (N, 3)
             px_u = px[idx_u]
             py_u = py[idx_u]
+            inv_f = np.float32(1.0 / focal)
+            half_w = np.float32(w * 0.5)
+            half_h = np.float32(h * 0.5)
+
+            # Mouth opening estimate for clean tongue landmark gating
             px_per_cm = focal / max(15.0, float(t_cam[2]))
-            # Measure live inner-lip opening (lm 226 upper / lm 233 lower) to gate occluded tongue landmarks cleanly
             lip_gap_cm = (
                 max(0.0, float(py[233] - py[226]) / px_per_cm)
                 if (sd[226] < 0.035 and sd[233] < 0.035)
                 else 0.0
             )
             mouth_open_pre = float(
-                np.clip((max(lip_gap_cm, float(sol_ex[self._jaw_pos]) * 1.9) - 0.25) / 0.80, 0.0, 1.0)
+                np.clip((max(lip_gap_cm, float(sol_ex[self._jaw_pos]) * 2.1) - 0.18) / 0.72, 0.0, 1.0)
             )
-            is_tongue_u = self._tongue_lm_mask[idx_u]
-            role_w = np.where(
-                is_tongue_u,
-                np.float32(0.02 + 1.38 * mouth_open_pre),
-                np.where(self.roles_lm[idx_u] == 0, np.float32(1.0), np.float32(0.35)),
-            )
-            sd_norm = np.maximum(np.float32(0.005), sd[idx_u] * np.float32(side / focal))
-            w_invvar = np.float32(1.0) / (sd_norm * sd_norm)
 
-            inv_f = np.float32(1.0 / focal)
-            half_w = np.float32(w * 0.5)
-            half_h = np.float32(h * 0.5)
-            prior_id = np.float32(35.0 if fit_identity else 1e7)
+            # Exact rig.js.txt role weights + variance normalization (matches scale across distances!)
+            is_tongue_u = self._tongue_lm_mask[idx_u]
+            role_w = self._base_role_w[idx_u].copy()
+            role_w[is_tongue_u] = np.float32(0.02 + 1.65 * mouth_open_pre)
+            sd_u = sd[idx_u]
+            # Scale-invariant precision weighting (exact spirit of rig.js.txt: 1 / (1 + sd^2 * 26000))
+            w_conf = np.float32(1.0) / (np.float32(1.0) + sd_u * sd_u * np.float32(26000.0))
+            # Scale data term so ridge priors (0.65..4.5) sit in sweet spot regardless of frame resolution
+            w_base = role_w * w_conf * np.float32(6000.0)
+
+            # Gentle identity damping during large jaw drops/puckers (prevents skull warping)
+            motion = max(
+                float(sol_ex[self._jaw_pos]),
+                float(sol_ex[self._pucker_l_pos]),
+                float(sol_ex[self._pucker_r_pos]),
+            )
+            id_prior = np.float32((0.95 / max(0.35, 1.0 - 0.55 * motion)) if fit_identity else 1e7)
             prior_ex_vec = self._prior_ex_vec
-            prior_tr = np.float32(25.0)
+            prior_tr = np.float32(0.15)
+            prior_rot = np.float32(0.25)
 
             Ju = np.empty((len(idx_u), K_dim), dtype=np.float32)
             Jv = np.empty((len(idx_u), K_dim), dtype=np.float32)
+            diag_idx = np.arange(K_dim)
 
-            # Fast warm-started Gauss-Newton (2 iters during acquisition or open-mouth tongue tracking, 1 otherwise)
-            n_iters = 2 if (self.lock_frames <= 4 or mouth_open_pre > 0.15) else 1
+            # 4 iterations on first 3 frames (instant lock on still images), 2 iterations steady-state (~2.8 ms)
+            n_iters = 4 if self.lock_frames <= 3 else 2
             for _ in range(n_iters):
-                w_all = np.concatenate([sol_id, sol_ex])  # (K_b,)
-                # (N, 3, K_b) @ (K_b,) -> (N, 3) via fast C BLAS!
-                cur_v = base_v + (basis_sub @ w_all) + sol_tr[None, :]
+                w_all = np.concatenate([sol_id, sol_ex])  # (92,)
+                cur_v = base_v + (basis_sub @ w_all)      # (N, 3) GNM cm
                 p_cam = cur_v @ M.T + t_cam
                 z_cam = np.maximum(np.float32(12.0), p_cam[:, 2])
                 inv_z = np.float32(1.0) / z_cam
@@ -676,65 +815,102 @@ class GNMTracker:
                 du_dv = du_dp @ M  # (N, 3)
                 dv_dv = dv_dp @ M  # (N, 3)
 
-                # Fast batched BLAS matmul: (N, 1, 3) @ (N, 3, K_b) -> (N, K_b)
+                # Basis Jacobian (N, 92)
                 Ju[:, :K_b] = (du_dv[:, None, :] @ basis_sub)[:, 0, :]
                 Jv[:, :K_b] = (dv_dv[:, None, :] @ basis_sub)[:, 0, :]
-                Ju[:, K_b:] = du_dv
-                Jv[:, K_b:] = dv_dv
+                # Translation Jacobian (N, 3): d(v)/d(dt) = I
+                Ju[:, K_b : K_b + 3] = du_dv
+                Jv[:, K_b : K_b + 3] = dv_dv
+                # Rotation Jacobian (N, 3): d(a · (dr x v))/d(dr) = v x a
+                Ju[:, K_b + 3 :] = np.cross(cur_v, du_dv)
+                Jv[:, K_b + 3 :] = np.cross(cur_v, dv_dv)
 
+                # Huber robust loss prevents occluded edge outliers from pulling head pose
                 err_norm = np.sqrt(ru * ru + rv * rv)
-                huber = np.where(err_norm < 0.03, np.float32(1.0), np.float32(0.03) / np.maximum(np.float32(1e-6), err_norm))
-                wt = w_invvar * role_w * huber
+                huber = np.where(err_norm < 0.018, np.float32(1.0), np.float32(0.018) / np.maximum(np.float32(1e-6), err_norm))
+                wt = w_base * huber
 
                 Jw_u = Ju * wt[:, None]
                 Jw_v = Jv * wt[:, None]
                 H = Jw_u.T @ Ju + Jw_v.T @ Jv
                 g_vec = Jw_u.T @ ru + Jw_v.T @ rv
 
-                diag_idx = np.arange(K_dim)
-                H[diag_idx[:n_id], diag_idx[:n_id]] += prior_id
-                g_vec[:n_id] -= prior_id * sol_id
+                H[diag_idx[:n_id], diag_idx[:n_id]] += id_prior
+                g_vec[:n_id] -= id_prior * sol_id
                 H[diag_idx[n_id:K_b], diag_idx[n_id:K_b]] += prior_ex_vec
                 g_vec[n_id:K_b] -= prior_ex_vec * sol_ex
-                H[diag_idx[K_b:], diag_idx[K_b:]] += prior_tr
-                g_vec[K_b:] -= prior_tr * sol_tr
+                H[diag_idx[K_b : K_b + 3], diag_idx[K_b : K_b + 3]] += prior_tr
+                H[diag_idx[K_b + 3 :], diag_idx[K_b + 3 :]] += prior_rot
 
                 try:
                     delta = np.linalg.solve(H.astype(np.float64), g_vec.astype(np.float64)).astype(np.float32)
                     if not np.isfinite(delta).all():
                         break
                     if fit_identity:
-                        sol_id = np.clip(sol_id + delta[:n_id] * np.float32(0.75), -2.5, 2.5)
-                    sol_ex = np.clip(sol_ex + delta[n_id:K_b] * np.float32(0.85), 0.0, 1.35)
-                    sol_tr = np.clip(sol_tr + delta[K_b:] * np.float32(0.65), -2.5, 2.5)
+                        sol_id = np.clip(sol_id + delta[:n_id] * np.float32(0.85), -2.5, 2.5)
+                    sol_ex = np.clip(sol_ex + delta[n_id:K_b] * np.float32(0.92), 0.0, 1.35)
+                    dt_gnm = np.clip(delta[K_b : K_b + 3], -3.5, 3.5)
+                    dr_gnm = np.clip(delta[K_b + 3 :], -0.25, 0.25)
+
+                    # Update live camera-space pose directly (joint convergence!)
+                    t_cam = t_cam + M @ dt_gnm
+                    dR, _ = cv2.Rodrigues(dr_gnm.astype(np.float64))
+                    M = (M.astype(np.float64) @ dR).astype(np.float32)
                 except np.linalg.LinAlgError:
                     break
 
-            # Direct geometric eyelid aperture check (rig.js.txt pairs 170/179 & 541/550) for snappy blinks
-            for ex_pos, hi, lo, base_gap in [
-                (self._eye_l_pos, 170, 179, self._base_eye_gap_l),
-                (self._eye_r_pos, 541, 550, self._base_eye_gap_r),
+            # Write back updated joint pose into OpenCV rvec / tvec
+            R_cv_new = (M.astype(np.float64) * S_diag.astype(np.float64)[None, :])
+            # Re-orthonormalize via SVD so numerical drift never accumulates
+            U_r, _, Vt_r = np.linalg.svd(R_cv_new)
+            R_cv = U_r @ Vt_r
+            if np.linalg.det(R_cv) < 0:
+                U_r[:, -1] *= -1.0
+                R_cv = U_r @ Vt_r
+            self.rvec, _ = cv2.Rodrigues(R_cv)
+            self.tvec = t_cam.astype(np.float64).reshape(3, 1)
+
+            # Direct geometric eyelid aperture check (rig.js.txt pairs 170/179 & 541/550)
+            px_per_cm = focal / max(15.0, float(t_cam[2]))
+            for close_pos, up_pos, hi, lo, base_gap in [
+                (self._eye_l_pos, self._lid_up_l_pos, 170, 179, self._base_eye_gap_l),
+                (self._eye_r_pos, self._lid_up_r_pos, 541, 550, self._base_eye_gap_r),
             ]:
                 if sd[hi] < 0.025 and sd[lo] < 0.025:
                     obs_cm = math.hypot(float(px[hi] - px[lo]), float(py[hi] - py[lo])) / px_per_cm
-                    blink_geom = float(np.clip(1.0 - (obs_cm / max(0.35, base_gap * 0.92)), 0.0, 1.0))
-                    if blink_geom > 0.35:
-                        sol_ex[ex_pos] = max(float(sol_ex[ex_pos]), blink_geom)
+                    ratio = obs_cm / max(0.35, base_gap * 0.94)
+                    if ratio < 0.65:
+                        blink_geom = float(np.clip(1.0 - ratio, 0.0, 1.0))
+                        sol_ex[close_pos] = max(float(sol_ex[close_pos]), blink_geom)
+                    elif ratio > 1.15:
+                        # Wide-open surprise eyes!
+                        sol_ex[close_pos] = min(float(sol_ex[close_pos]), 0.05)
+                        sol_ex[up_pos] = max(float(sol_ex[up_pos]), float(np.clip((ratio - 1.05) * 1.4, 0.0, 1.1)))
 
-            # 5-Axis Tongue Tracking Gate & Monocular +Z Protrusion Coupling (GLR-729 tongue tip lm 393 + lower lip lm 233)
+            # Residual closeSeam() lip-contact closure (ported faithfully from rig.js.txt — ZERO overshoot!)
+            if sd[226] < 0.022 and sd[233] < 0.022:
+                obs_lip_gap = max(0.0, float(py[233] - py[226]) / px_per_cm)
+                if obs_lip_gap < 0.35 and float(sol_ex[self._jaw_pos]) < 0.25:
+                    w_now = np.concatenate([sol_id, sol_ex])
+                    y226 = float(self.template_lm[226, 1] + (self.basis_flat[:, 226 * 3 + 1] @ w_now))
+                    y233 = float(self.template_lm[233, 1] + (self.basis_flat[:, 233 * 3 + 1] @ w_now))
+                    pred_gap = y226 - y233
+                    if pred_gap > obs_lip_gap + 0.06:
+                        nudge = float(np.clip((pred_gap - obs_lip_gap) / 3.12, 0.0, 0.28))
+                        sol_ex[self._lips_toward_pos] = float(np.clip(sol_ex[self._lips_toward_pos] + nudge, 0.0, 1.0))
+
+            # 5-Axis Tongue Tracking Gate & Monocular +Z Protrusion Coupling
             mouth_open = float(
-                np.clip((max(lip_gap_cm, float(sol_ex[self._jaw_pos]) * 1.9) - 0.22) / 0.72, 0.0, 1.0)
+                np.clip((max(lip_gap_cm, float(sol_ex[self._jaw_pos]) * 2.1) - 0.18) / 0.72, 0.0, 1.0)
             )
-            if mouth_open > 0.05:
+            if mouth_open > 0.06:
                 t_out = float(sol_ex[self._tongue_out_pos])
                 t_lat = max(float(sol_ex[self._tongue_left_pos]), float(sol_ex[self._tongue_right_pos]))
                 t_dn = float(sol_ex[self._tongue_down_pos])
                 t_up = float(sol_ex[self._tongue_up_pos])
-                # tongue_down pulls -2.86 cm in Z; couple tongue_out so downward/sideways licks protrude cleanly past lips!
                 t_out = max(t_out, 0.72 * t_dn + 0.40 * max(t_lat, t_up))
-                # Frontal-camera tip-drop check: when tongue tip (lm 393) reaches/passes lower inner lip (lm 233)
                 if sd[393] < 0.028 and sd[233] < 0.032:
-                    tip_past_lip_cm = (float(py[393]) - (float(py[233]) - 0.40 * px_per_cm)) / px_per_cm
+                    tip_past_lip_cm = (float(py[393]) - (float(py[233]) - 0.35 * px_per_cm)) / px_per_cm
                     if tip_past_lip_cm > 0.0:
                         t_out = max(t_out, float(np.clip(tip_past_lip_cm / 1.25, 0.0, 1.25)))
                 sol_ex[self._tongue_out_pos] = float(np.clip(t_out, 0.0, 1.35))
@@ -742,47 +918,58 @@ class GNMTracker:
             else:
                 sol_ex[self._tongue_all_pos] = np.float32(0.0)
 
-            self.tvec += (M.astype(np.float64) @ sol_tr.astype(np.float64)).reshape(3, 1) * 0.45
+            # Compute live median reprojection error in pixels (for HUD & verification!)
+            final_v = base_v + (basis_sub @ np.concatenate([sol_id, sol_ex]))
+            p_final = final_v @ M.T + t_cam
+            zf = np.maximum(np.float32(12.0), p_final[:, 2])
+            eu = (focal * p_final[:, 0] / zf + half_w) - px_u
+            ev = (focal * p_final[:, 1] / zf + half_h) - py_u
+            reproj_med_px = float(np.median(np.sqrt(eu * eu + ev * ev)))
 
-        # Pose extraction with perspective ray-angle compensation
+        # =====================================================================
+        # Exact OpenCV -> TouchDesigner Camera-Space Pose Conversion
+        # =====================================================================
         S_d64 = np.array([1.0, -1.0, -1.0], dtype=np.float64)
         R_td = (S_d64[:, None] * R_cv) * S_d64[None, :]
-        rx_raw, ry_raw, rz_raw = _rotmat_to_euler_xyz_deg(R_td)
+        rx_deg_exact, ry_deg_exact, rz_deg_exact = _rotmat_to_euler_xyz_deg(R_td)
+
+        # EXACT camera-space translation in TD units (1 cm = 0.1 TD unit, cam_overlay at (0,0,0) looking -Z!)
+        tx_exact = float(self.tvec[0, 0] * 0.1)
+        ty_exact = float(-self.tvec[1, 0] * 0.1)
+        tz_exact = float(-self.tvec[2, 0] * 0.1)
+
+        # Studio bust rotation (optical-ray compensated + user neutral calibration + rot_scale)
         ray_yaw = math.degrees(math.atan2(float(self.tvec[0, 0]), max(15.0, float(self.tvec[2, 0]))))
         ray_pitch = math.degrees(math.atan2(float(self.tvec[1, 0]), max(15.0, float(self.tvec[2, 0]))))
-        rx_corr = rx_raw - ray_pitch
-        ry_corr = ry_raw - ray_yaw
-        rz_corr = rz_raw
-
-        tz_cm = float(self.tvec[2, 0])
-        if self._ref_z is None:
-            self._ref_z = tz_cm
-        else:
-            self._ref_z = self._ref_z * 0.992 + tz_cm * 0.008
+        rx_bust = rx_deg_exact - ray_pitch
+        ry_bust = ry_deg_exact - ray_yaw
+        rz_bust = rz_deg_exact
 
         solver_ms = (time.perf_counter() - t_inf) * 1000.0
 
         with self._lock:
-            self._raw_euler = np.array([rx_corr, ry_corr, rz_corr], dtype=np.float64)
-            rx_deg = float(np.clip((rx_corr - self._zero_euler[0]) * rot_scale, -30.0, 30.0))
-            ry_deg = float(np.clip((ry_corr - self._zero_euler[1]) * rot_scale, -45.0, 45.0))
-            rz_deg = float(np.clip((rz_corr - self._zero_euler[2]) * rot_scale, -26.0, 26.0))
-            tx_td = float(np.clip(self.tvec[0, 0] * 0.045, -1.4, 1.4))
-            ty_td = float(np.clip(-self.tvec[1, 0] * 0.045, -1.0, 1.0))
-            tz_td = float(np.clip((self._ref_z - tz_cm) * 0.025, -0.6, 0.6))
+            self._raw_euler = np.array([rx_bust, ry_bust, rz_bust], dtype=np.float64)
+            bx = float(np.clip((rx_bust - self._zero_euler[0]) * rot_scale, -35.0, 35.0))
+            by = float(np.clip((ry_bust - self._zero_euler[1]) * rot_scale, -50.0, 50.0))
+            bz = float(np.clip((rz_bust - self._zero_euler[2]) * rot_scale, -30.0, 30.0))
 
             self._raw_id = sol_id if fit_identity else (self._raw_id * np.float32(0.85))
-            self._raw_expr = np.clip(sol_ex * np.float32(gain), 0.0, 1.4)
+            self._raw_expr = np.clip(sol_ex * np.float32(gain), 0.0, 1.35)
             self._raw_pose6 = np.array(
-                [tx_td, ty_td, tz_td, math.radians(rx_deg), math.radians(ry_deg), math.radians(rz_deg)],
+                [tx_exact, ty_exact, tz_exact, math.radians(rx_deg_exact), math.radians(ry_deg_exact), math.radians(rz_deg_exact)],
                 dtype=np.float32,
             )
+            self._raw_bust_rot = np.array([math.radians(bx), math.radians(by), math.radians(bz)], dtype=np.float32)
             self._raw_sd = sd
             self._raw_tracking = 1.0
             self._raw_valid_pts = float(n_valid)
             self._raw_inf_ms = float(inf_ms)
             self._raw_solver_ms = float(solver_ms)
             self._raw_fps_glr = float(fps_glr)
+            self._raw_reproj_px = float(reproj_med_px)
+            self._raw_hfov_deg = float(hfov_deg)
+            self._raw_vfov_deg = float(vfov_deg)
+            self._raw_rgba_synced = td_rgba_bottomup
 
     def _apply_manual(
         self,

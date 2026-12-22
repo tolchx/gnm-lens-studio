@@ -6,7 +6,7 @@ Build /project1/GNM_POP_Studio inside TouchDesigner 2025.32460.
 import json
 from pathlib import Path
 
-TD_DIR = Path(__file__).resolve().parent if "__file__" in globals() else Path(project.folder)
+TD_DIR = Path(__file__).resolve().parent
 ASSETS_DIR = TD_DIR / "gnm_assets"
 MANIFEST = json.loads((ASSETS_DIR / "gnm_manifest.json").read_text(encoding="utf-8"))
 
@@ -79,7 +79,20 @@ def build_gnm_pop_studio():
     p.min, p.max, p.normMin, p.normMax, p.default, p.val = 0.0, 2.5, 0.0, 2.0, 1.0, 1.0
 
     p = p_ctrl.appendFloat("Smoothing", label="Smoothing")[0]
-    p.min, p.max, p.normMin, p.normMax, p.default, p.val = 0.0, 0.92, 0.0, 0.9, 0.35, 0.35
+    p.min, p.max, p.normMin, p.normMax, p.default, p.val = 0.0, 0.92, 0.0, 0.9, 0.15, 0.15
+
+    p = p_ctrl.appendMenu("Syncmode", label="RGB <-> 3D Sync Mode")[0]
+    p.menuNames = ["synced", "async"]
+    p.menuLabels = ["Frame-Locked (0-Lag Overlay)", "Async Worker (60 FPS Studio)"]
+    p.default = "synced"
+    p.val = "synced"
+
+    p = p_ctrl.appendFile("Mediafile", label="Test Video / Image")[0]
+    p.default = str(TD_DIR / "test_media" / "test_faces_demo.mp4")
+    p.val = str(TD_DIR / "test_media" / "test_faces_demo.mp4")
+
+    p = p_ctrl.appendFloat("Overlayblend", label="Overlay 3D Opacity")[0]
+    p.min, p.max, p.normMin, p.normMax, p.default, p.val = 0.0, 1.0, 0.0, 1.0, 0.78, 0.78
 
     p = p_ctrl.appendFloat("Contour", label="Contour Allowance")[0]
     p.min, p.max, p.normMin, p.normMax, p.default, p.val = 0.0, 1.5, 0.0, 1.2, 0.78, 0.78
@@ -220,7 +233,8 @@ def build_gnm_pop_studio():
 
     movie_in = vid.create("moviefileinTOP", "movie_in")
     _set_pos(movie_in, 0, -50)
-    movie_in.par.file = str(TD_DIR.parent / "docs" / "preview.png")
+    movie_in.par.file.expr = "parent.GnmStudio.par.Mediafile"
+    movie_in.par.play = True
 
     sw_vid = vid.create("switchTOP", "switch_source")
     _set_pos(sw_vid, 200, 25)
@@ -228,21 +242,38 @@ def build_gnm_pop_studio():
     sw_vid.inputConnectors[1].connect(movie_in)
     sw_vid.par.index.expr = "0 if parent.GnmStudio.par.Source == 'webcam' else 1"
 
+    # Single unified 16:9 aspect fit (shared identically by GLR tracking AND RGB overlay!)
+    fit_master = vid.create("fitTOP", "fit_master")
+    _set_pos(fit_master, 380, 25)
+    fit_master.inputConnectors[0].connect(sw_vid)
+    fit_master.par.outputresolution = "custom"
+    fit_master.par.resolutionw = 1280
+    fit_master.par.resolutionh = 720
+    fit_master.par.fit = "fitbest"
+
     fit_track = vid.create("fitTOP", "fit_track")
-    _set_pos(fit_track, 400, 25)
-    fit_track.inputConnectors[0].connect(sw_vid)
+    _set_pos(fit_track, 560, 120)
+    fit_track.inputConnectors[0].connect(fit_master)
     fit_track.par.outputresolution = "custom"
     fit_track.par.resolutionw = 640
     fit_track.par.resolutionh = 360
     fit_track.par.fit = "fitbest"
 
     null_vid = vid.create("nullTOP", "null_video")
-    _set_pos(null_vid, 600, 25)
+    _set_pos(null_vid, 740, 120)
     null_vid.inputConnectors[0].connect(fit_track)
 
     out_vid = vid.create("outTOP", "out_video")
-    _set_pos(out_vid, 800, 25)
+    _set_pos(out_vid, 920, 120)
     out_vid.inputConnectors[0].connect(null_vid)
+
+    null_vid_hd = vid.create("nullTOP", "null_video_hd")
+    _set_pos(null_vid_hd, 740, -40)
+    null_vid_hd.inputConnectors[0].connect(fit_master)
+
+    out_vid_hd = vid.create("outTOP", "out_video_hd")
+    _set_pos(out_vid_hd, 920, -40)
+    out_vid_hd.inputConnectors[0].connect(null_vid_hd)
 
     # =========================================================================
     # 2. GNM_Assets (baseCOMP) - Float32 GPU Morph & Meta Texture Banks
@@ -366,6 +397,8 @@ class GLRTrackerEXT:
             if vid is not None and vid.width > 16 and vid.height > 16:
                 arr = vid.numpyArray(delayed=True)
 
+        # In 'overlay' view mode, automatically use exact camera-space 'free' pose for sub-pixel RGB-3D alignment!
+        eff_pose_mode = "free" if str(studio.par.Viewmode.eval()) == "overlay" else str(studio.par.Posemode.eval())
         self.tracker.process_frame(
             arr,
             track_active=track_active,
@@ -374,8 +407,9 @@ class GLRTrackerEXT:
             smoothing=float(studio.par.Smoothing.eval()),
             contour=float(studio.par.Contour.eval()),
             mirror=bool(studio.par.Mirror.eval()),
-            pose_mode=str(studio.par.Posemode.eval()),
+            pose_mode=eff_pose_mode,
             rot_scale=float(studio.par.Rotscale.eval()),
+            sync_mode=str(studio.par.Syncmode.eval()),
             manual_jaw=float(studio.par.Manualjaw.eval()),
             manual_smile=float(studio.par.Manualsmile.eval()),
             manual_blink=float(studio.par.Manualblink.eval()),
@@ -446,7 +480,7 @@ def onCook(scriptOp):
     cb_p.par.language = "python"
     cb_p.text = """POSE_KEYS = [
     'tx','ty','tz','rx','ry','rz','sx','sy','sz',
-    'neck_rx','neck_ry','neck_rz','tracking','valid_pts','inference_ms','fps_glr'
+    'neck_rx','neck_ry','neck_rz','tracking','valid_pts','inference_ms','solver_ms','fps_glr','reproj_px','hfov','vfov'
 ]
 def onCook(scriptOp):
     scriptOp.clear()
@@ -513,19 +547,22 @@ def onCook(scriptOp):
     _set_pos(filein, 0, -180)
     filein.par.file = str(ASSETS_DIR / "gnm_base.ply")
 
-    # Add point Color attribute so glslPOP can write anatomical metadata into Color
+    # Add point Color + Tex attributes so glslPOP writes anatomical metadata (Color) & exact iris/pupil UVs (Tex)
     attr_init = defm.create("attributePOP", "attr_init")
     _set_pos(attr_init, 180, -180)
     attr_init.inputConnectors[0].connect(filein)
-    attr_init.par.attr.sequence.numBlocks = 1
+    attr_init.par.attr.sequence.numBlocks = 2
     attr_init.par.attr0name = "color"
     attr_init.par.attr0type = "color"
+    attr_init.par.attr1name = "tex"
+    attr_init.par.attr1type = "float"
+    attr_init.par.attr1numcomps = 3
 
     # GPU Compute Shader POP: 93 GNM Morph Targets + Neck LBS
     glsl_def = defm.create("glslPOP", "glsl_gnm_deform")
     _set_pos(glsl_def, 380, -180)
     glsl_def.inputConnectors[0].connect(attr_init)
-    glsl_def.par.outputattrs = "P Color"
+    glsl_def.par.outputattrs = "P Color Tex"
     glsl_def.par.sampler.sequence.numBlocks = 2
     glsl_def.par.sampler0name = "sMorphs"
     glsl_def.par.sampler0top = "in_morphs"
@@ -595,8 +632,16 @@ void main() {{
         p += headW * ((R * rel) - rel);
     }}
 
+    vec3 restP = TDIn_P(0, id);
+    bool isEye = (meta.g > 0.35 && meta.g < 0.65);
+    vec3 eyeC = (restP.x >= 0.0) ? vec3(3.085263, 0.002575, -0.004525) : vec3(-3.085263, -0.002575, 0.004525);
+    float eyeU = 0.5 + (restP.x - eyeC.x) * 0.07;
+    float eyeV = 0.2 + (restP.y - eyeC.y) * 0.07;
     P[id] = p;
-    Color[id] = vec4(meta.g, meta.b, meta.a, clamp(uWeights[{JAW_DROP_INDEX}], 0.0, 1.0));
+    Color[id] = isEye
+        ? vec4(meta.g, eyeU, eyeV, clamp(uWeights[{JAW_DROP_INDEX}], 0.0, 1.0))
+        : vec4(meta.g, meta.b, meta.a, clamp(uWeights[{JAW_DROP_INDEX}], 0.0, 1.0));
+    Tex[id] = vec3(eyeU, eyeV, 0.0);
 }}
 """
 
@@ -1275,6 +1320,7 @@ void main() {
     vec3 worldNorm;
     vec3 camPos;
     vec4 regionData;
+    vec2 uv0;
 } oVert;
 
 void main() {
@@ -1284,6 +1330,7 @@ void main() {
     oVert.worldNorm = normalize(TDDeformNorm(TDNormal()));
     oVert.camPos = uTDMats[TDCameraIndex()].camInverse[3].xyz;
     oVert.regionData = TDColor();
+    oVert.uv0 = TDTexCoord(0).xy;
     gl_Position = TDWorldToProj(worldSpacePos);
 }
 """
@@ -1292,6 +1339,7 @@ void main() {
     vec3 worldNorm;
     vec3 camPos;
     vec4 regionData;
+    vec2 uv0;
 } iVert;
 
 out vec4 fragColor;
@@ -1305,39 +1353,46 @@ void main() {
     float exterior = iVert.regionData.b;
     float jawOpen = iVert.regionData.a;
 
-    // Anatomical palette inspired by Cerulean.graphShader
-    vec3 col = vec3(0.18, 0.44, 0.86); // Cerulean skin
+    // Anatomical palette matched to Cerulean.graphShader (with crisp sclera/iris/pupil!)
+    vec3 col = vec3(0.18, 0.44, 0.86);
     float specPow = 36.0;
-    float specAmt = 0.38;
+    float specAmt = 0.36;
 
     if (region < -0.1) {
-        // Mouth interior cavity (darkened with jaw closure)
-        col = vec3(0.06, 0.03, 0.05) * (0.35 + 0.65 * jawOpen);
-        specAmt = 0.05;
+        // Mouth interior cavity
+        col = vec3(0.03, 0.015, 0.025) * (0.25 + 0.75 * jawOpen);
+        specAmt = 0.04;
     } else if (region > 0.85) {
         // Teeth
-        col = vec3(0.92, 0.93, 0.96) * (0.45 + 0.55 * jawOpen);
+        col = vec3(0.92, 0.93, 0.95) * (0.40 + 0.60 * jawOpen);
         specPow = 96.0;
-        specAmt = 0.85;
+        specAmt = 0.82;
     } else if (region > 0.75) {
         // Tongue
-        col = vec3(0.68, 0.25, 0.36) * (0.40 + 0.60 * jawOpen);
+        col = vec3(0.72, 0.27, 0.39) * (0.35 + 0.65 * jawOpen);
         specPow = 42.0;
         specAmt = 0.35;
     } else if (region > 0.66) {
         // Gums
-        col = vec3(0.55, 0.20, 0.30) * (0.40 + 0.60 * jawOpen);
-        specAmt = 0.25;
+        col = vec3(0.55, 0.20, 0.30) * (0.35 + 0.65 * jawOpen);
+        specAmt = 0.22;
     } else if (region > 0.35 && region < 0.65) {
-        // Outer eyeball / iris
-        col = vec3(0.75, 0.88, 1.0);
+        // Eyeball: exact iris/pupil UVs carried cleanly in Color.gb (never broken by POP attribute binding!)
+        vec2 iris = vec2(iVert.regionData.g - 0.5, iVert.regionData.b - 0.2);
+        float r = length(iris);
+        vec3 irisCol = mix(vec3(0.055, 0.14, 0.20), vec3(0.22, 0.42, 0.56), smoothstep(0.016, 0.032, r));
+        irisCol *= 0.50 + 0.50 * (1.0 - smoothstep(0.031, 0.040, r));
+        irisCol = mix(vec3(0.015, 0.028, 0.052), irisCol, smoothstep(0.012, 0.017, r));
+        col = mix(irisCol, vec3(0.84, 0.88, 0.92), smoothstep(0.031, 0.035, r));
+        col += vec3(0.90, 0.95, 1.0) * (1.0 - smoothstep(0.002, 0.008, length(iris - vec2(0.010, 0.010))));
+        neckFade = 1.0;
         specPow = 128.0;
-        specAmt = 0.95;
+        specAmt = 0.85;
     } else if (region < 0.025) {
         // Lips
-        col = vec3(0.24, 0.54, 0.95);
+        col = vec3(0.24, 0.52, 0.92);
         specPow = 54.0;
-        specAmt = 0.50;
+        specAmt = 0.46;
     } else if (region > 0.14) {
         // Scalp region subtle tint
         col = mix(vec3(0.18, 0.44, 0.86), vec3(0.10, 0.25, 0.58), clamp((region - 0.14) * 9.0, 0.0, 1.0));
@@ -1356,11 +1411,10 @@ void main() {
     float s1 = pow(max(dot(N, H1), 0.0), specPow) * specAmt;
     float fres = pow(1.0 - max(dot(N, V), 0.0), 3.0);
 
-    vec3 lit = col * (0.16 + 0.78 * d1 + 0.26 * d2)
+    vec3 lit = col * (0.18 + 0.78 * d1 + 0.26 * d2)
              + vec3(0.85, 0.93, 1.0) * s1
-             + vec3(0.28, 0.78, 1.0) * (fres * 0.55 + d3 * 0.22);
+             + vec3(0.28, 0.78, 1.0) * (fres * 0.52 + d3 * 0.22);
 
-    // Subtle neck fade at bottom collar
     lit *= (0.45 + 0.55 * neckFade);
     fragColor = TDOutputSwizzle(vec4(lit, 1.0));
 }
@@ -1586,12 +1640,26 @@ void main() {
     geo_tr.par.material = "mat_trails"
     geo_tr.par.render.expr = "parent.GnmStudio.par.Enableparticles or parent.GnmStudio.par.Viewmode == 'particles'"
 
-    # Camera & Lights (fixed studio camera framing bust + crown cleanly)
+    # Camera 1: fixed studio bust camera
     cam = stg.create("cameraCOMP", "cam_main")
     _set_pos(cam, 480, -140)
     cam.par.tx = 0.0
     cam.par.ty = -0.55
     cam.par.tz = 5.95
+
+    # Camera 2: exact pinhole RGB-matched overlay camera (sits at origin looking -Z, matches solvePnP FOV 1:1!)
+    cam_ov = stg.create("cameraCOMP", "cam_overlay")
+    _set_pos(cam_ov, 480, -260)
+    cam_ov.par.tx = 0.0
+    cam_ov.par.ty = 0.0
+    cam_ov.par.tz = 0.0
+    cam_ov.par.rx = 0.0
+    cam_ov.par.ry = 0.0
+    cam_ov.par.rz = 0.0
+    cam_ov.par.near = 0.2
+    cam_ov.par.far = 100.0
+    cam_ov.par.viewanglemethod = "horzfov"
+    cam_ov.par.fov.expr = "float(op('in_pose')['hfov']) if float(op('in_pose')['hfov']) > 10.0 else 53.130102"
 
     l_key = stg.create("lightCOMP", "light_key")
     _set_pos(l_key, 660, -140)
@@ -1615,10 +1683,10 @@ void main() {
     env_l.par.envlightmap = "null_env"
     env_l.par.dimmer = 1.5
 
-    # Render TOP
+    # Render TOP (auto-selects exact pinhole cam_overlay in overlay/free mode!)
     ren = stg.create("renderTOP", "render_main")
     _set_pos(ren, 820, 120)
-    ren.par.camera = "cam_main"
+    ren.par.camera.expr = "'cam_overlay' if (parent.GnmStudio.par.Viewmode == 'overlay' or parent.GnmStudio.par.Posemode == 'free') else 'cam_main'"
     ren.par.geometry = "geo_head geo_landmarks geo_particles geo_trails"
     ren.par.lights = "light_key light_rim env_studio"
     ren.par.resolutionw = 1280
@@ -1646,7 +1714,8 @@ void main() {
     fit_bg_vid.par.outputresolution = "custom"
     fit_bg_vid.par.resolutionw = 1280
     fit_bg_vid.par.resolutionh = 720
-    fit_bg_vid.par.fit = "fitoutside"
+    # Match VideoIn/fit_master EXACTLY ('fitbest') so RGB pixels & 3D projection never diverge on non-16:9 inputs!
+    fit_bg_vid.par.fit = "fitbest"
 
     flip_vid = stg.create("flipTOP", "flip_bg_vid")
     _set_pos(flip_vid, 740, -220)
@@ -1659,9 +1728,14 @@ void main() {
     sw_bg.inputConnectors[1].connect(flip_vid)
     sw_bg.par.index.expr = "1 if parent.GnmStudio.par.Viewmode == 'overlay' else 0"
 
+    lvl_ov = stg.create("levelTOP", "level_overlay_alpha")
+    _set_pos(lvl_ov, 920, 120)
+    lvl_ov.inputConnectors[0].connect(ren)
+    lvl_ov.par.opacity.expr = "parent.GnmStudio.par.Overlayblend if parent.GnmStudio.par.Viewmode == 'overlay' else 1.0"
+
     comp_bg = stg.create("compositeTOP", "comp_over_bg")
-    _set_pos(comp_bg, 1020, 80)
-    comp_bg.inputConnectors[0].connect(ren)
+    _set_pos(comp_bg, 1040, 80)
+    comp_bg.inputConnectors[0].connect(lvl_ov)
     comp_bg.inputConnectors[1].connect(sw_bg)
     comp_bg.par.operand = "over"
 
@@ -1670,8 +1744,8 @@ void main() {
     _set_pos(hud, 1020, -100)
     hud.par.resolutionw = 1280
     hud.par.resolutionh = 720
-    hud.par.fontsizex = 13
-    hud.par.fontsizey = 13
+    hud.par.fontsizex = 11
+    hud.par.fontsizey = 11
     hud.par.alignx = "left"
     hud.par.aligny = "top"
     hud.par.positionx = 18
@@ -1682,11 +1756,12 @@ void main() {
     hud.par.fontcolora.expr = "1.0 if parent.GnmStudio.par.Showhud else 0.0"
     hud.par.bgalpha = 0.0
     hud.par.text.expr = (
-        "f\"GNM v4 POPs (17k pts / 93 morphs)   |   "
+        "f\"GNM v4 POPs (17k pts / 93 morphs / 68 expr)   |   "
         "FX: {parent.GnmStudio.par.Meshfx.eval().upper()}   |   "
         "View: {parent.GnmStudio.par.Viewmode.eval().upper()}   |   "
         "GLR 729: {'LOCKED' if float(op('in_pose')['tracking']) > 0.5 else 'MANUAL/IDLE'} "
-        "({int(float(op('in_pose')['valid_pts']))}/729, {float(op('in_pose')['fps_glr']):.0f} Hz, {float(op('in_pose')['inference_ms']):.1f} ms)\""
+        "({int(float(op('in_pose')['valid_pts']))}/729, err {float(op('in_pose')['reproj_px']):.1f}px, "
+        "{float(op('in_pose')['inference_ms']):.1f}+{float(op('in_pose')['solver_ms']):.1f}ms, {parent.GnmStudio.par.Syncmode.eval().upper()})\""
     )
 
     comp_hud = stg.create("compositeTOP", "comp_hud")
@@ -1755,7 +1830,7 @@ void main() {
     _wire_port(lmp, "out_lm_pop", stg, "in_lm_pop")
     _wire_port(prt, "out_particles", stg, "in_particles")
     _wire_port(prt, "out_trails", stg, "in_trails")
-    _wire_port(vid, "out_video", stg, "in_video")
+    _wire_port(vid, "out_video_hd", stg, "in_video")
     _wire_port(trk, "out_pose", stg, "in_pose")
 
     # Final studio output null + out
