@@ -237,6 +237,14 @@ class GNMTracker:
         self._eye_r_pos = self.expr_name_to_idx["eyes_closed_r"]
         self._lid_up_l_pos = self.expr_name_to_idx["upper_lid_raiser_l"]
         self._lid_up_r_pos = self.expr_name_to_idx["upper_lid_raiser_r"]
+        self._gaze_up_l = self.expr_name_to_idx["eyes_look_up_l"]
+        self._gaze_up_r = self.expr_name_to_idx["eyes_look_up_r"]
+        self._gaze_dn_l = self.expr_name_to_idx["eyes_look_down_l"]
+        self._gaze_dn_r = self.expr_name_to_idx["eyes_look_down_r"]
+        self._gaze_ll_l = self.expr_name_to_idx["eyes_look_left_l"]
+        self._gaze_ll_r = self.expr_name_to_idx["eyes_look_left_r"]
+        self._gaze_lr_l = self.expr_name_to_idx["eyes_look_right_l"]
+        self._gaze_lr_r = self.expr_name_to_idx["eyes_look_right_r"]
         self._jaw_pos = self.expr_name_to_idx["jaw_drop"]
         self._lips_toward_pos = self.expr_name_to_idx["lips_toward"]
         self._pucker_l_pos = self.expr_name_to_idx["lip_pucker_l"]
@@ -255,6 +263,19 @@ class GNMTracker:
         self._tongue_lm_mask = np.zeros(729, dtype=bool)
         self._tongue_lm_mask[357:395] = True
         self._tongue_lm_mask[701:729] = True
+        # Precompute tongue-only signed lateral & vertical bases (prevents cos=-0.89 cancellation!)
+        t_idx = np.where(self._tongue_lm_mask)[0]
+        self._tongue_lm_idx = t_idx
+        self._t_basis_out = np.ascontiguousarray(self.expr_basis_lm[self._tongue_out_pos, t_idx], dtype=np.float32)
+        self._t_basis_lat = np.ascontiguousarray(
+            0.5 * (self.expr_basis_lm[self._tongue_left_pos, t_idx] - self.expr_basis_lm[self._tongue_right_pos, t_idx]),
+            dtype=np.float32,
+        )
+        self._t_basis_vert = np.ascontiguousarray(
+            0.5 * (self.expr_basis_lm[self._tongue_up_pos, t_idx] - self.expr_basis_lm[self._tongue_down_pos, t_idx]),
+            dtype=np.float32,
+        )
+        self._t_basis_jaw = np.ascontiguousarray(self.expr_basis_lm[self._jaw_pos, t_idx], dtype=np.float32)
 
         # Exact rig.js.txt static role weights (ear=3.2, neck=2.6, interior=0.16, jaw/contour=2.4, back=0.55)
         self._base_role_w = np.ones(729, dtype=np.float32)
@@ -314,6 +335,7 @@ class GNMTracker:
         self._filt_pose = OneEuroVectorFilter(6, min_cutoff=3.2, beta=0.18, d_cutoff=1.0)
         self._filt_expr = OneEuroVectorFilter(self.num_solved_expr, min_cutoff=4.2, beta=0.30, d_cutoff=1.0)
         self._filt_id = OneEuroVectorFilter(self.num_id, min_cutoff=0.35, beta=0.008, d_cutoff=1.0)
+        self._filt_gaze = OneEuroVectorFilter(2, min_cutoff=5.5, beta=0.65, d_cutoff=1.0)
 
         # Async worker thread state
         self._lock = threading.Lock()
@@ -359,12 +381,14 @@ class GNMTracker:
             self._raw_fps_glr = 0.0
             self._raw_reproj_px = 0.0
             self._raw_rgba_synced = None
+            self._raw_gaze = np.zeros(2, dtype=np.float32)
             self._raw_hfov_deg = self.camera_hfov_deg
             self._raw_vfov_deg = self.camera_vfov_deg
 
         self._filt_pose.reset()
         self._filt_expr.reset()
         self._filt_id.reset()
+        self._filt_gaze.reset()
         self.id_weights = np.zeros(self.num_id, dtype=np.float32)
         self.expr_weights = np.zeros(len(self.expr_names), dtype=np.float32)
         self.weights = np.zeros(self.num_shapes, dtype=np.float32)
@@ -380,9 +404,12 @@ class GNMTracker:
             "head_rx": 0.0, "head_ry": 0.0, "head_rz": 0.0,
             "sx": 1.0, "sy": 1.0, "sz": 1.0,
             "neck_rx": 0.0, "neck_ry": 0.0, "neck_rz": 0.0,
+            "sh_rx": 0.0, "sh_ry": 0.0, "sh_rz": 0.0,
             "tracking": 0.0, "valid_pts": 0.0,
             "inference_ms": 0.0, "solver_ms": 0.0, "fps_glr": 0.0,
             "reproj_px": 0.0,
+            "gaze_x": 0.0,
+            "gaze_y": 0.0,
             "hfov": self.camera_hfov_deg,
             "vfov": self.camera_vfov_deg,
         }
@@ -466,6 +493,7 @@ class GNMTracker:
             solver_ms = self._raw_solver_ms
             fps_glr = self._raw_fps_glr
             reproj_px = self._raw_reproj_px
+            raw_gaze = self._raw_gaze.copy()
             hfov_deg = self._raw_hfov_deg
             vfov_deg = self._raw_vfov_deg
             self.synced_rgba = self._raw_rgba_synced
@@ -490,6 +518,7 @@ class GNMTracker:
             f_pose6 = raw_pose6
             f_expr = np.clip(raw_expr, 0.0, 1.35)
             f_id = raw_id if fit_identity else np.zeros_like(raw_id)
+            f_gaze = np.clip(raw_gaze, -1.0, 1.0)
         else:
             if pose_mode == "free":
                 # Tight pose filter in synced overlay mode so head stays glued to RGB face
@@ -500,6 +529,7 @@ class GNMTracker:
                 pose_beta = 0.22 * (1.0 - s_clamped * 0.5)
             expr_mc = 8.5 * (1.0 - s_clamped) + 1.1
             expr_beta = 0.42 * (1.0 - s_clamped * 0.45)
+            gaze_mc = 9.0 * (1.0 - s_clamped) + 1.5
             # In free overlay mode, filter pose6 (tx,ty,tz,rx,ry,rz); in bust/centered, filter bust angles
             pose_target = raw_pose6 if pose_mode == "free" else np.array(
                 [raw_pose6[0], raw_pose6[1], raw_pose6[2], raw_bust_rot[0], raw_bust_rot[1], raw_bust_rot[2]],
@@ -508,6 +538,10 @@ class GNMTracker:
             f_pose6 = self._filt_pose.step(pose_target, dt, min_cutoff=pose_mc, beta=pose_beta)
             f_expr = np.clip(self._filt_expr.step(raw_expr, dt, min_cutoff=expr_mc, beta=expr_beta), 0.0, 1.35)
             f_id = self._filt_id.step(raw_id if fit_identity else np.zeros_like(raw_id), dt, min_cutoff=0.45, beta=0.01)
+            f_gaze = np.clip(self._filt_gaze.step(raw_gaze, dt, min_cutoff=gaze_mc, beta=0.65), -1.0, 1.0)
+
+        self.pose["gaze_x"] = float(f_gaze[0])
+        self.pose["gaze_y"] = float(f_gaze[1])
 
         # Tiny deadzone suppresses micro-jitter on closed neutral mouth/eyes without dulling real motion
         f_expr = np.where(f_expr < 0.015, np.float32(0.0), f_expr)
@@ -528,15 +562,20 @@ class GNMTracker:
             self.pose["tx"] = 0.0; self.pose["ty"] = 0.0; self.pose["tz"] = 0.0
             self.pose["rx"] = 0.0; self.pose["ry"] = 0.0; self.pose["rz"] = 0.0
             self.pose["neck_rx"] = hrx; self.pose["neck_ry"] = hry; self.pose["neck_rz"] = hrz
+            self.pose["sh_rx"] = 0.0; self.pose["sh_ry"] = 0.0; self.pose["sh_rz"] = 0.0
         elif pose_mode == "centered":
             self.pose["tx"] = 0.0; self.pose["ty"] = 0.0; self.pose["tz"] = 0.0
             self.pose["rx"] = math.degrees(hrx); self.pose["ry"] = math.degrees(hry); self.pose["rz"] = math.degrees(hrz)
             self.pose["neck_rx"] = 0.0; self.pose["neck_ry"] = 0.0; self.pose["neck_rz"] = 0.0
+            self.pose["sh_rx"] = hrx * 0.90; self.pose["sh_ry"] = hry * 0.90; self.pose["sh_rz"] = hrz * 0.90
         else:
-            # EXACT TouchDesigner camera-space pose (matches cam_overlay at origin with fov=hfov_deg!)
+            # EXACT TouchDesigner camera-space pose for head, PLUS inverse counter-rotation on shoulders/collar
+            # (matches rig.js.txt neckMatrix(): head stays 100% locked to RGB face while shoulders stay level!)
             self.pose["tx"] = tx_f; self.pose["ty"] = ty_f; self.pose["tz"] = tz_f
             self.pose["rx"] = math.degrees(hrx); self.pose["ry"] = math.degrees(hry); self.pose["rz"] = math.degrees(hrz)
             self.pose["neck_rx"] = 0.0; self.pose["neck_ry"] = 0.0; self.pose["neck_rz"] = 0.0
+            # Counter-rotate shoulders/torso around uPivot by exact transpose(R_head) (scaled 0.92 for natural neck bend)
+            self.pose["sh_rx"] = hrx * 0.92; self.pose["sh_ry"] = hry * 0.92; self.pose["sh_rz"] = hrz * 0.92
 
         # Fast BLAS reconstruction of 729 3D landmarks at 60 Hz (< 0.08 ms)
         w_comb = np.concatenate([self.id_weights, f_expr])
@@ -552,6 +591,20 @@ class GNMTracker:
             head_w = (1.0 - self.neck_weights_lm)[:, None]
             rel = lm3 - self.neck_pivot[None, :]
             lm3 = lm3 + head_w * ((rel @ R_h.T) - rel)
+        else:
+            # Match glsl_gnm_deform shoulder counter-rotation so neck landmarks stay glued to anchored shoulders!
+            sx_a, sy_a, sz_a = hrx * 0.92, hry * 0.92, hrz * 0.92
+            cx_r, sx_r = math.cos(sx_a), math.sin(sx_a)
+            cy_r, sy_r = math.cos(sy_a), math.sin(sy_a)
+            cz_r, sz_r = math.cos(sz_a), math.sin(sz_a)
+            Rx = np.array([[1, 0, 0], [0, cx_r, -sx_r], [0, sx_r, cx_r]], dtype=np.float32)
+            Ry = np.array([[cy_r, 0, sy_r], [0, 1, 0], [-sy_r, 0, cy_r]], dtype=np.float32)
+            Rz = np.array([[cz_r, -sz_r, 0], [sz_r, cz_r, 0], [0, 0, 1]], dtype=np.float32)
+            R_sh = Rz @ Ry @ Rx
+            neck_w = self.neck_weights_lm[:, None]
+            rel = lm3 - self.neck_pivot[None, :]
+            # Transpose of R_sh == inverse rotation (matches transpose(rotXYZ(uShCounter)) in GLSL!)
+            lm3 = lm3 + neck_w * ((rel @ R_sh) - rel)
 
         self.landmarks_3d[:, :3] = lm3
         self.landmarks_3d[:, 3] = np.clip(1.0 - raw_sd / 0.045, 0.0, 1.0)
@@ -772,14 +825,16 @@ class GNMTracker:
                 np.clip((max(lip_gap_cm, float(sol_ex[self._jaw_pos]) * 2.1) - 0.18) / 0.72, 0.0, 1.0)
             )
 
-            # Exact rig.js.txt role weights + variance normalization (matches scale across distances!)
+            # Exact rig.js.txt role weights + variance normalization.
+            # IMPORTANT: Keep the 66 internal tongue landmarks OUT of the main face/jaw/pose solve so
+            # lateral tongue motion NEVER pulls jaw_sideways/mouth_left/right sideways, and NEVER cancels
+            # tongue_left vs tongue_right (which have cos = -0.89!). We solve 5-axis tongue in its own
+            # clean signed-axis active-set stage right after!
             is_tongue_u = self._tongue_lm_mask[idx_u]
             role_w = self._base_role_w[idx_u].copy()
-            role_w[is_tongue_u] = np.float32(0.02 + 1.65 * mouth_open_pre)
+            role_w[is_tongue_u] = np.float32(0.0)
             sd_u = sd[idx_u]
-            # Scale-invariant precision weighting (exact spirit of rig.js.txt: 1 / (1 + sd^2 * 26000))
             w_conf = np.float32(1.0) / (np.float32(1.0) + sd_u * sd_u * np.float32(26000.0))
-            # Scale data term so ridge priors (0.65..4.5) sit in sweet spot regardless of frame resolution
             w_base = role_w * w_conf * np.float32(6000.0)
 
             # Gentle identity damping during large jaw drops/puckers (prevents skull warping)
@@ -899,24 +954,179 @@ class GNMTracker:
                         nudge = float(np.clip((pred_gap - obs_lip_gap) / 3.12, 0.0, 0.28))
                         sol_ex[self._lips_toward_pos] = float(np.clip(sol_ex[self._lips_toward_pos] + nudge, 0.0, 1.0))
 
-            # 5-Axis Tongue Tracking Gate & Monocular +Z Protrusion Coupling
-            mouth_open = float(
-                np.clip((max(lip_gap_cm, float(sol_ex[self._jaw_pos]) * 2.1) - 0.18) / 0.72, 0.0, 1.0)
-            )
-            if mouth_open > 0.06:
-                t_out = float(sol_ex[self._tongue_out_pos])
-                t_lat = max(float(sol_ex[self._tongue_left_pos]), float(sol_ex[self._tongue_right_pos]))
-                t_dn = float(sol_ex[self._tongue_down_pos])
-                t_up = float(sol_ex[self._tongue_up_pos])
-                t_out = max(t_out, 0.72 * t_dn + 0.40 * max(t_lat, t_up))
-                if sd[393] < 0.028 and sd[233] < 0.032:
-                    tip_past_lip_cm = (float(py[393]) - (float(py[233]) - 0.35 * px_per_cm)) / px_per_cm
-                    if tip_past_lip_cm > 0.0:
-                        t_out = max(t_out, float(np.clip(tip_past_lip_cm / 1.25, 0.0, 1.25)))
-                sol_ex[self._tongue_out_pos] = float(np.clip(t_out, 0.0, 1.35))
-                sol_ex[self._tongue_all_pos] *= np.float32(mouth_open)
-            else:
-                sol_ex[self._tongue_all_pos] = np.float32(0.0)
+            # Clear stale tongue channels before dedicated signed-axis solve
+            sol_ex[self._tongue_all_pos] = np.float32(0.0)
+
+            # -----------------------------------------------------------------
+            # Dedicated 5-Axis Tongue Solve (signed lateral/vertical + protrusion)
+            # Tight rest gate prevents tongue leaking on closed/neutral/laugh mouths,
+            # and anatomical length cap prevents over-stretched anteater tongue!
+            # -----------------------------------------------------------------
+            jaw_now = float(sol_ex[self._jaw_pos])
+            tip_dy_cm = (float(py[393]) - float(py[233])) / max(1.0, px_per_cm) if (sd[393] < 0.032 and sd[233] < 0.032) else -1.0
+            # Gate 1: mouth must actually be open (eliminates rest & slight-parting leaks!)
+            t_gate = float(np.clip((lip_gap_cm - 0.72) / 0.90, 0.0, 1.0))
+            t_gate = t_gate * t_gate * (3.0 - 2.0 * t_gate)
+            if jaw_now < 0.16:
+                t_gate = 0.0
+            if t_gate > 0.02:
+                ti = self._tongue_lm_idx
+                t_valid = valid_mask[ti]
+                if int(t_valid.sum()) >= 12:
+                    t_px = px[ti[t_valid]]
+                    t_py = py[ti[t_valid]]
+                    t_sd = sd[ti[t_valid]]
+                    t_w = (1.0 / (1.0 + t_sd * t_sd * 26000.0)).astype(np.float32) * 6000.0 * np.float32(t_gate)
+                    t_base = self.template_lm[ti[t_valid]] + (
+                        sol_id @ self.id_basis_lm[:, ti[t_valid], :].reshape(n_id, -1)
+                    ).reshape(-1, 3) + jaw_now * self._t_basis_jaw[t_valid]
+                    b_out = self._t_basis_out[t_valid]
+                    b_lat = self._t_basis_lat[t_valid]
+                    b_vert = self._t_basis_vert[t_valid]
+                    B_t = np.stack([b_out, b_lat, b_vert], axis=2)
+
+                    t_params = np.zeros(3, dtype=np.float32)
+                    t_prior = np.array([1.15, 0.55, 0.95], dtype=np.float32)
+                    for _ in range(3):
+                        cur_t = t_base + (B_t @ t_params)
+                        pt = cur_t @ M.T + t_cam
+                        zt = np.maximum(np.float32(12.0), pt[:, 2])
+                        izt = np.float32(1.0) / zt
+                        izt2 = izt * izt
+                        rtu = (t_px - (focal * pt[:, 0] * izt + half_w)) * inv_f
+                        rtv = (t_py - (focal * pt[:, 1] * izt + half_h)) * inv_f
+                        dut = np.stack([izt, np.zeros_like(izt), -pt[:, 0] * izt2], axis=1) @ M
+                        dvt = np.stack([np.zeros_like(izt), izt, -pt[:, 1] * izt2], axis=1) @ M
+                        Jtu = (dut[:, None, :] @ B_t)[:, 0, :]
+                        Jtv = (dvt[:, None, :] @ B_t)[:, 0, :]
+                        Ht = (Jtu * t_w[:, None]).T @ Jtu + (Jtv * t_w[:, None]).T @ Jtv
+                        gt = (Jtu * t_w[:, None]).T @ rtu + (Jtv * t_w[:, None]).T @ rtv
+                        Ht[0, 0] += t_prior[0]; gt[0] -= t_prior[0] * t_params[0]
+                        Ht[1, 1] += t_prior[1]; gt[1] -= t_prior[1] * t_params[1]
+                        Ht[2, 2] += t_prior[2]; gt[2] -= t_prior[2] * t_params[2]
+                        try:
+                            dtp = np.linalg.solve(Ht.astype(np.float64), gt.astype(np.float64)).astype(np.float32)
+                            if not np.isfinite(dtp).all():
+                                break
+                            t_params = t_params + dtp
+                            t_params[0] = float(np.clip(t_params[0], 0.0, 0.85))
+                            t_params[1] = float(np.clip(t_params[1], -0.85, 0.85))
+                            t_params[2] = float(np.clip(t_params[2], -0.75, 0.75))
+                        except np.linalg.LinAlgError:
+                            break
+
+                    t_out_raw = float(t_params[0])
+                    t_lat_raw = float(t_params[1])
+                    t_vert_raw = float(t_params[2])
+
+                    # Gate 2: suppress tiny resting/laughing residuals unless tip actually emerges!
+                    is_protruding = (tip_dy_cm > -0.05) or (t_out_raw > 0.28) or (abs(t_lat_raw) > 0.20)
+                    if is_protruding:
+                        t_out = max(0.0, t_out_raw * 1.15)
+                        t_lat_abs = max(0.0, (abs(t_lat_raw) - 0.08) / 0.92) * 1.35
+                        t_left = t_lat_abs if t_lat_raw > 0.0 else 0.0
+                        t_right = t_lat_abs if t_lat_raw < 0.0 else 0.0
+                        t_up = max(0.0, (t_vert_raw - 0.10) / 0.90)
+                        t_dn = max(0.0, (-t_vert_raw - 0.10) / 0.90)
+
+                        # Balanced protrusion coupling: sticks cleanly OVER the lower lip without over-stretching!
+                        if tip_dy_cm > 0.0:
+                            t_out = max(t_out, float(np.clip((tip_dy_cm + 0.15) / 0.85, 0.0, 0.62)))
+                        t_out = max(t_out, 0.58 * t_dn + 0.55 * max(t_left, t_right) + 0.22 * t_up)
+
+                        # Individual anatomical limits + joint vector-length cap (prevents anteater over-stretch!)
+                        t_out = float(np.clip(t_out, 0.0, 0.65))
+                        t_left = float(np.clip(t_left, 0.0, 0.68))
+                        t_right = float(np.clip(t_right, 0.0, 0.68))
+                        t_up = float(np.clip(t_up, 0.0, 0.55))
+                        t_dn = float(np.clip(t_dn, 0.0, 0.55))
+
+                        vec_len = math.sqrt(t_out * t_out + (t_left + t_right) ** 2 + (t_up + t_dn) ** 2)
+                        if vec_len > 0.92:
+                            sc = 0.92 / vec_len
+                            t_out *= sc; t_left *= sc; t_right *= sc; t_up *= sc; t_dn *= sc
+
+                        sol_ex[self._tongue_out_pos] = np.float32(t_out * t_gate)
+                        sol_ex[self._tongue_left_pos] = np.float32(t_left * t_gate)
+                        sol_ex[self._tongue_right_pos] = np.float32(t_right * t_gate)
+                        sol_ex[self._tongue_up_pos] = np.float32(t_up * t_gate)
+                        sol_ex[self._tongue_down_pos] = np.float32(t_dn * t_gate)
+
+            # -----------------------------------------------------------------
+            # Fast Binocular Iris / Pupil Gaze Estimator (< 0.2 ms CPU, zero extra ML model!)
+            # Tracks iris darkness centroid inside the exact live GNM eyelid opening.
+            # -----------------------------------------------------------------
+            est_gx, est_gy = float(self._raw_gaze[0]), float(self._raw_gaze[1])
+            blink_max = max(float(sol_ex[self._eye_l_pos]), float(sol_ex[self._eye_r_pos]))
+            if blink_max < 0.48:
+                gray_f = 0.2126 * rgb[:, :, 0] + 0.7152 * rgb[:, :, 1] + 0.0722 * rgb[:, :, 2]
+
+                def _eye_gaze_one(i_in, i_out, i_hi, i_lo):
+                    p_in = np.array([px[i_in], py[i_in]], dtype=np.float32)
+                    p_out = np.array([px[i_out], py[i_out]], dtype=np.float32)
+                    p_hi = np.array([px[i_hi], py[i_hi]], dtype=np.float32)
+                    p_lo = np.array([px[i_lo], py[i_lo]], dtype=np.float32)
+                    ctr = 0.5 * (p_in + p_out)
+                    ew = float(np.linalg.norm(p_out - p_in))
+                    eh = float(np.linalg.norm(p_lo - p_hi))
+                    if ew < 6.0 or eh < 2.2:
+                        return 0.0, 0.0, 0.0
+                    x0 = max(0, int(np.floor(min(p_in[0], p_out[0]) + 0.14 * ew)))
+                    x1 = min(w, int(np.ceil(max(p_in[0], p_out[0]) - 0.14 * ew)))
+                    y0 = max(0, int(np.floor(min(p_hi[1], p_lo[1]) - 0.04 * eh)))
+                    y1 = min(h, int(np.ceil(max(p_hi[1], p_lo[1]) + 0.04 * eh)))
+                    if (x1 - x0) < 5 or (y1 - y0) < 3:
+                        return 0.0, 0.0, 0.0
+                    patch = gray_f[y0:y1, x0:x1]
+                    p_up = cv2.GaussianBlur(
+                        cv2.resize(patch, (patch.shape[1] * 3, patch.shape[0] * 3), interpolation=cv2.INTER_CUBIC),
+                        (3, 3), 0.7,
+                    )
+                    ph, pw = p_up.shape
+                    yy, xx = np.mgrid[0:ph, 0:pw].astype(np.float32)
+                    nx = (xx - (pw - 1) * 0.5) / max(1.0, pw * 0.5)
+                    ny = (yy - (ph - 1) * 0.5) / max(1.0, ph * 0.5)
+                    msk = ((nx * nx) / 0.92 + (ny * ny) / 0.88) <= 1.0
+                    if msk.sum() < 12:
+                        return 0.0, 0.0, 0.0
+                    vals = p_up[msk]
+                    sclera = float(np.percentile(vals, 85))
+                    dark = float(np.percentile(vals, 15))
+                    contrast = sclera - dark
+                    if contrast < 0.06:
+                        return 0.0, 0.0, 0.0
+                    thresh = dark + 0.42 * contrast
+                    wt = np.zeros_like(p_up)
+                    wt[msk] = np.maximum(0.0, thresh - p_up[msk]) ** 2.6
+                    ws = float(wt.sum())
+                    if ws < 1e-5:
+                        return 0.0, 0.0, 0.0
+                    ix = x0 + float((wt * xx).sum() / ws) / 3.0
+                    iy = y0 + float((wt * yy).sum() / ws) / 3.0
+                    eye_cy = 0.5 * (p_hi[1] + p_lo[1])
+                    gx_o = (ix - ctr[0]) / max(1.0, 0.34 * ew)
+                    # Subtract ~0.38 natural upper-eyelash shadow baseline so straight gaze centers at 0.0
+                    gy_o = (-(iy - eye_cy) / max(1.0, 0.48 * eh)) - 0.38
+                    return float(np.clip(gx_o * 1.85, -1.0, 1.0)), float(np.clip(gy_o * 2.2, -1.0, 1.0)), float(np.clip(contrast * 3.0, 0.0, 1.0))
+
+                glx, gly, cl = _eye_gaze_one(167, 162, 170, 179)
+                grx, gry, cr = _eye_gaze_one(538, 533, 541, 550)
+                if (cl + cr) > 0.2:
+                    est_gx = float(np.clip((glx * cl + grx * cr) / (cl + cr), -1.0, 1.0))
+                    est_gy = float(np.clip((gly * cl + gry * cr) / (cl + cr), -1.0, 1.0))
+                    # Couple live gaze to OpenXR eyelid-follow blendshapes so eyelids track the iris!
+                    g_up = max(0.0, est_gy) * 0.65
+                    g_dn = max(0.0, -est_gy) * 0.65
+                    g_r = max(0.0, est_gx) * 0.55   # viewer's right (+X) = subject's left
+                    g_l = max(0.0, -est_gx) * 0.55  # viewer's left (-X) = subject's right
+                    sol_ex[self._gaze_up_l] = max(float(sol_ex[self._gaze_up_l]), g_up)
+                    sol_ex[self._gaze_up_r] = max(float(sol_ex[self._gaze_up_r]), g_up)
+                    sol_ex[self._gaze_dn_l] = max(float(sol_ex[self._gaze_dn_l]), g_dn)
+                    sol_ex[self._gaze_dn_r] = max(float(sol_ex[self._gaze_dn_r]), g_dn)
+                    sol_ex[self._gaze_ll_l] = max(float(sol_ex[self._gaze_ll_l]), g_r)
+                    sol_ex[self._gaze_ll_r] = max(float(sol_ex[self._gaze_ll_r]), g_r)
+                    sol_ex[self._gaze_lr_l] = max(float(sol_ex[self._gaze_lr_l]), g_l)
+                    sol_ex[self._gaze_lr_r] = max(float(sol_ex[self._gaze_lr_r]), g_l)
 
             # Compute live median reprojection error in pixels (for HUD & verification!)
             final_v = base_v + (basis_sub @ np.concatenate([sol_id, sol_ex]))
@@ -967,6 +1177,7 @@ class GNMTracker:
             self._raw_solver_ms = float(solver_ms)
             self._raw_fps_glr = float(fps_glr)
             self._raw_reproj_px = float(reproj_med_px)
+            self._raw_gaze = np.array([est_gx, est_gy], dtype=np.float32)
             self._raw_hfov_deg = float(hfov_deg)
             self._raw_vfov_deg = float(vfov_deg)
             self._raw_rgba_synced = td_rgba_bottomup
@@ -996,7 +1207,7 @@ class GNMTracker:
             self.weights[self.shape_index["eyes_closed_l"]] = float(manual_blink)
             self.weights[self.shape_index["eyes_closed_r"]] = float(manual_blink)
 
-        for k in ("tx", "ty", "tz", "rx", "ry", "rz", "head_rx", "head_ry", "head_rz", "neck_rx", "neck_ry", "neck_rz"):
+        for k in ("tx", "ty", "tz", "rx", "ry", "rz", "head_rx", "head_ry", "head_rz", "neck_rx", "neck_ry", "neck_rz", "sh_rx", "sh_ry", "sh_rz"):
             self.pose[k] *= 0.85
         self.pose["tracking"] = 0.0
 

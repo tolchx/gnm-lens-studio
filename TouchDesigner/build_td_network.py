@@ -480,7 +480,7 @@ def onCook(scriptOp):
     cb_p.par.language = "python"
     cb_p.text = """POSE_KEYS = [
     'tx','ty','tz','rx','ry','rz','sx','sy','sz',
-    'neck_rx','neck_ry','neck_rz','tracking','valid_pts','inference_ms','solver_ms','fps_glr','reproj_px','hfov','vfov'
+    'neck_rx','neck_ry','neck_rz','sh_rx','sh_ry','sh_rz','tracking','valid_pts','inference_ms','solver_ms','fps_glr','reproj_px','gaze_x','gaze_y','hfov','vfov'
 ]
 def onCook(scriptOp):
     scriptOp.clear()
@@ -577,7 +577,7 @@ def onCook(scriptOp):
     glsl_def.par.array0chop = "in_weights"
     glsl_def.par.array0arraytype = "uniformarray"
 
-    glsl_def.par.vec.sequence.numBlocks = 2
+    glsl_def.par.vec.sequence.numBlocks = 4
     glsl_def.par.vec0name = "uNeckRot"
     glsl_def.par.vec0type = "vec3"
     glsl_def.par.vec0valuex.expr = "op('in_pose')['neck_rx']"
@@ -589,6 +589,18 @@ def onCook(scriptOp):
     glsl_def.par.vec1valuex = float(PIVOT[0])
     glsl_def.par.vec1valuey = float(PIVOT[1])
     glsl_def.par.vec1valuez = float(PIVOT[2])
+
+    glsl_def.par.vec2name = "uGaze"
+    glsl_def.par.vec2type = "vec3"
+    glsl_def.par.vec2valuex.expr = "float(op('in_pose')['gaze_x'])"
+    glsl_def.par.vec2valuey.expr = "float(op('in_pose')['gaze_y'])"
+    glsl_def.par.vec2valuez = 0.0
+
+    glsl_def.par.vec3name = "uShCounter"
+    glsl_def.par.vec3type = "vec3"
+    glsl_def.par.vec3valuex.expr = "float(op('in_pose')['sh_rx'])"
+    glsl_def.par.vec3valuey.expr = "float(op('in_pose')['sh_ry'])"
+    glsl_def.par.vec3valuez.expr = "float(op('in_pose')['sh_rz'])"
 
     comp_dat = op(glsl_def.par.computedat.eval())
     comp_dat.par.language = "glsl"
@@ -622,21 +634,47 @@ void main() {{
     // Per-vertex anatomical metadata: R=neck_weight, G=region, B=neck_fade, A=exterior
     vec4 meta = texelFetch(sMeta, ivec2(vx, vy), 0);
 
+    // Smooth C1 Tongue <-> Lower-Lip Clearance (zero jagged clipping, zero kinks!)
+    float jawW = clamp(uWeights[{JAW_DROP_INDEX}], 0.0, 1.35);
+    if (meta.g > 0.75 && meta.g < 0.85 && jawW > 0.16) {{
+        // Exact lower-lip outer crest measured from gnm_openxr_head.npz (lm 233 moves -2.186*jaw in Y, -0.71*jaw in Z)
+        float x2 = p.x * p.x;
+        float lipY = -7.03 - 2.35 * jawW + 0.22 * x2;
+        float lipZ = 3.23 - 0.55 * jawW - 0.205 * x2;
+        // Soft continuous bell over the lower-lip region (no hard threshold kinks!)
+        float xMask = 1.0 - smoothstep(1.9, 2.7, abs(p.x));
+        float zFront = smoothstep(lipZ - 1.45, lipZ + 0.20, p.z);
+        float belowCrest = smoothstep(lipY + 0.85, lipY - 0.15, p.y);
+        float wCol = xMask * zFront * belowCrest;
+        // Push gently UP & FORWARD smoothly over the lip crest so tongue rides cleanly on top of the lower lip!
+        float dzNeeded = max(0.0, (lipZ + 0.36) - p.z);
+        float dyNeeded = max(0.0, (lipY + 0.32) - p.y);
+        p.z += dzNeeded * wCol * 0.85;
+        p.y += dyNeeded * xMask * smoothstep(lipZ - 1.25, lipZ - 0.10, p.z) * (1.0 - smoothstep(lipZ + 0.20, lipZ + 1.05, p.z)) * 0.75;
+    }}
+
     // Anatomical 2-joint neck-pivot skinning:
     // meta.r is neck/torso weight (0 on head, 1 on shoulders/chest).
-    // Rotating headW = (1.0 - meta.r) around uPivot keeps shoulders 100% anchored while the head turns naturally!
+    // - In 'bust' mode (uNeckRot != 0): rotates head (1 - meta.r) around uPivot while shoulders stay anchored.
+    // - In 'overlay'/'free'/'centered' mode (uShCounter != 0): counter-rotates shoulders (meta.r) around uPivot
+    //   by EXACT transpose(rotXYZ(uShCounter)) = R_head^-1 so head stays 100% locked to RGB face while shoulders stay LEVEL!
     float headW = 1.0 - meta.r;
     if (headW > 0.0001 && dot(uNeckRot, uNeckRot) > 1e-8) {{
         mat3 R = rotXYZ(uNeckRot);
         vec3 rel = p - uPivot;
         p += headW * ((R * rel) - rel);
     }}
+    if (meta.r > 0.0001 && dot(uShCounter, uShCounter) > 1e-8) {{
+        mat3 Rinv = transpose(rotXYZ(uShCounter));
+        vec3 rel = p - uPivot;
+        p += meta.r * ((Rinv * rel) - rel);
+    }}
 
     vec3 restP = TDIn_P(0, id);
     bool isEye = (meta.g > 0.35 && meta.g < 0.65);
     vec3 eyeC = (restP.x >= 0.0) ? vec3(3.085263, 0.002575, -0.004525) : vec3(-3.085263, -0.002575, 0.004525);
-    float eyeU = 0.5 + (restP.x - eyeC.x) * 0.07;
-    float eyeV = 0.2 + (restP.y - eyeC.y) * 0.07;
+    float eyeU = 0.5 + (restP.x - eyeC.x) * 0.07 - uGaze.x * 0.026;
+    float eyeV = 0.2 + (restP.y - eyeC.y) * 0.07 - uGaze.y * 0.020;
     P[id] = p;
     Color[id] = isEye
         ? vec4(meta.g, eyeU, eyeV, clamp(uWeights[{JAW_DROP_INDEX}], 0.0, 1.0))

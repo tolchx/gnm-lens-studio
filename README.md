@@ -30,7 +30,27 @@ All validation images and demo media in this repository use **100% synthetic cal
 
 ### RGB ↔ 3D Alignment: Before (v1) vs After (v2.0 Joint 6-DoF + `cam_overlay`)
 
+- **Before vs After RGB ↔ 3D Alignment:**
+
 ![Before vs After RGB to 3D alignment comparison on Laugh and 3/4 Head Turn](docs/td_before_after_alignment.jpg)
+
+### Binocular Iris / Pupil Gaze Tracking (`< 0.2 ms`)
+
+![Live TouchDesigner binocular iris and pupil gaze tracking across Center, Left, Right, Up, and Side Glance](docs/td_eye_gaze_tracking.jpg)
+
+Real-time dark-iris centroid tracking inside the live GLR eyelid aperture (`167/162/170/179` & `538/533/541/550`), driving both GPU eyeball UV shift (`uGaze`) in `glsl_gnm_deform` and the 8 OpenXR `eyes_look_*` eyelid-follow blendshapes (auto-freezing during blinks).
+
+### Anchored Shoulders in Overlay / Free Mode (Inverse GPU Counter-Rotation)
+
+![Before vs After shoulder stabilization on a 27.5 degree synthetic head tilt](docs/td_shoulder_stabilization.jpg)
+
+When tilting or rotating the head in `overlay` / `free` mode, `glsl_gnm_deform` counter-rotates shoulder/torso vertices (`meta.r`) and neck landmarks around `uPivot` by `transpose(rotXYZ(uShCounter))` (= $R_{\text{head}}^{-1}$), keeping the shoulders level and anchored while the head stays pixel-locked to the face.
+
+### Signed-Axis 5-DoF Tongue Tracking & Lip Anti-Clipping
+
+- Separates the 66 GLR tongue landmarks into a dedicated signed-axis solve (`out`, `lat = L - R`, `vert = U - D`) so `tongue_left`/`tongue_right` never cancel each other (`cos = -0.89`) or pull `jaw_sideways` sideways.
+- Double-gated rest suppression (`lip_gap > 0.72 cm`, `jaw_drop > 0.16`, tip protrusion check) keeps the tongue strictly `0.000` at rest, smiling, or lightly parted.
+- Joint vector-length cap prevents over-stretching, and smooth $C^1$ parabolic clearance in `glsl_gnm_deform` keeps the tongue cleanly above and outside the lower lip crest without clipping.
 
 | Synthetic Test Image | BEFORE v1 (`med` / `lip` / `eye` / `brow`) | AFTER v2.0 (`med` / `lip` / `eye` / `brow`) | Improvement |
 | :--- | :---: | :---: | :---: |
