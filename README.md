@@ -120,14 +120,15 @@ This script:
 2. Ensures `TouchDesigner/gnm_assets/yunet.onnx` (`230 KB`) is present.
 3. Runs [TouchDesigner/build_gnm_assets.py](TouchDesigner/build_gnm_assets.py) against the included `Conversion/weights/gnm-v4/v4_0/gnm_openxr_head.npz` and `glr_head_small/metadata.json` to generate `gnm_morphs.npy` (`1024 × 1581` float32), `gnm_meta.npy`, `gnm_base.ply`, `gnm_solver_data.npz`, and `gnm_manifest.json`.
 
-### 3. Build `/project1/GNM_POP_Studio` inside TouchDesigner
-Open **TouchDesigner 2025+**, open the Textport (`Alt + T`), and run:
+### 3. Open the Ready-to-Run `.toe` (with embedded TDMCP v1.2.0) — OR build from scratch
+- **Fastest (recommended):** Open **`TouchDesigner/GNM_POP_Studio_v1.2.toe`** directly in **TouchDesigner 2025+**. It includes `/project1/GNM_POP_Studio`, `GNM_Hair_POP`, binocular iris tracking, shoulder counter-rotation, gated 5-axis tongue tracking with lip anti-clipping, synthetic test media (`test_media/test_faces_demo.mp4`), and **TDMCP `v1.2.0`** pre-installed (all paths relative via `project.folder`).
+- **Or build programmatically** from the Textport (`Alt + T`):
 ```python
 exec(open(r"<path-to-repo>\TouchDesigner\build_td_network.py", encoding="utf-8").read())
 # Optional: add 14,400-strand GPU POP hair with RTX real-mesh collision
 exec(open(r"<path-to-repo>\TouchDesigner\build_hair_pop.py", encoding="utf-8").read())
 ```
-This builds the entire modular network inside **`/project1/GNM_POP_Studio`**, connects a preview null at **`/project1/null_gnm_preview`**, initializes async DirectML GPU inference (60 FPS), and starts both the GPU POP hair and particle simulations immediately.
+This builds the entire modular network inside **`/project1/GNM_POP_Studio`**, connects a preview null at **`/project1/null_gnm_preview`**, initializes DirectML GPU inference, and starts both the GPU POP hair and particle simulations immediately.
 
 ---
 
