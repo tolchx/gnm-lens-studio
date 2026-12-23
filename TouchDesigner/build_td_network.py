@@ -56,6 +56,10 @@ def build_gnm_pop_studio():
     p.default = True
     p.val = True
 
+    p = p_ctrl.appendToggle("Enabletongue", label="Tongue Tracking (5-Axis)")[0]
+    p.default = True
+    p.val = True
+
     p = p_ctrl.appendToggle("Mirror", label="Mirror Webcam")[0]
     p.default = True
     p.val = True
@@ -134,6 +138,17 @@ def build_gnm_pop_studio():
     p = p_vis.appendToggle("Showpip", label="Show Webcam PiP")[0]
     p.default = True
     p.val = True
+
+    p = p_vis.appendMenu("Rendermode", label="Render Mode (Dome / 360)")[0]
+    p.menuNames = ["render2d", "fisheye180", "dualparaboloid", "cubemap"]
+    p.menuLabels = [
+        "2D Perspective (Standard)",
+        "Fish-Eye 180 (Fulldome)",
+        "Dual Paraboloid (360)",
+        "Cube Map (360)",
+    ]
+    p.default = "render2d"
+    p.val = "render2d"
 
     p_part = studio.appendCustomPage("POP Particles")
     p = p_part.appendToggle("Enableparticles", label="Enable Face Particles & Trails")[0]
@@ -410,6 +425,7 @@ class GLRTrackerEXT:
             pose_mode=eff_pose_mode,
             rot_scale=float(studio.par.Rotscale.eval()),
             sync_mode=str(studio.par.Syncmode.eval()),
+            enable_tongue=bool(studio.par.Enabletongue.eval()) if hasattr(studio.par, "Enabletongue") else True,
             manual_jaw=float(studio.par.Manualjaw.eval()),
             manual_smile=float(studio.par.Manualsmile.eval()),
             manual_blink=float(studio.par.Manualblink.eval()),
@@ -1492,6 +1508,19 @@ void main() {
     mat_wire.par.destblend = "one"
     mat_wire.par.depthwriting = False
 
+    # 4a-dome) Fulldome / Fish-Eye compatible Phong Wireframe MAT (Line MAT is incompatible with Fish-Eye / Dual Paraboloid!)
+    mat_wire_dome = stg.create("phongMAT", "mat_wire_dome")
+    _set_pos(mat_wire_dome, 340, -100)
+    mat_wire_dome.par.applypointcolor = True
+    mat_wire_dome.par.ambdiff = True
+    mat_wire_dome.par.diffr = 0.85
+    mat_wire_dome.par.diffg = 0.85
+    mat_wire_dome.par.diffb = 0.85
+    mat_wire_dome.par.blending = True
+    mat_wire_dome.par.srcblend = "sa"
+    mat_wire_dome.par.destblend = "one"
+    mat_wire_dome.par.depthwriting = False
+
     # 4b) Iridescent Hologram / Thin-Film GLSL MAT (amazing for Shatter, Crystal, Voxels, Liquid!)
     mat_holo = stg.create("glslMAT", "mat_hologram")
     _set_pos(mat_holo, 220, 380)
@@ -1591,6 +1620,19 @@ void main() {
     mat_tr.par.destblend = "one"
     mat_tr.par.depthwriting = False
 
+    # 7-dome) Fulldome / Fish-Eye compatible Phong Trails MAT
+    mat_tr_dome = stg.create("phongMAT", "mat_trails_dome")
+    _set_pos(mat_tr_dome, 340, -560)
+    mat_tr_dome.par.applypointcolor = True
+    mat_tr_dome.par.ambdiff = True
+    mat_tr_dome.par.diffr = 0.85
+    mat_tr_dome.par.diffg = 0.85
+    mat_tr_dome.par.diffb = 0.85
+    mat_tr_dome.par.blending = True
+    mat_tr_dome.par.srcblend = "sa"
+    mat_tr_dome.par.destblend = "one"
+    mat_tr_dome.par.depthwriting = False
+
     # Geometry COMP 1: GNM Head POP
     geo_head = stg.create("geometryCOMP", "geo_head")
     _set_pos(geo_head, 480, 200)
@@ -1622,7 +1664,8 @@ void main() {
     geo_head.par.render.expr = "parent.GnmStudio.par.Viewmode not in ('landmarks', 'particles') or parent.GnmStudio.par.Meshfx != 'none'"
     geo_head.par.material.expr = (
         "'mat_points' if parent.GnmStudio.par.Viewmode == 'pointcloud' else "
-        "('mat_wire' if (parent.GnmStudio.par.Meshfx == 'plexus' or parent.GnmStudio.par.Fxshader == 'wireframe' or parent.GnmStudio.par.Viewmode == 'wireframe') else "
+        "(('mat_wire_dome' if (op('render_main').par.rendermode.eval() in ('fisheye180', 'dualparaboloid', 'cubemap', 'cubemapods') or parent.GnmStudio.par.Rendermode.eval() != 'render2d') else 'mat_wire') "
+        "if (parent.GnmStudio.par.Meshfx == 'plexus' or parent.GnmStudio.par.Fxshader == 'wireframe' or parent.GnmStudio.par.Viewmode == 'wireframe') else "
         "('mat_hologram' if (parent.GnmStudio.par.Fxshader == 'hologram' or (parent.GnmStudio.par.Fxshader == 'auto' and parent.GnmStudio.par.Meshfx in ('shatter', 'crystal', 'voxels'))) else "
         "('mat_chrome' if (parent.GnmStudio.par.Fxshader == 'chrome' or (parent.GnmStudio.par.Fxshader == 'auto' and (parent.GnmStudio.par.Meshfx == 'liquid' or parent.GnmStudio.par.Viewmode == 'chrome'))) else 'mat_cerulean')))"
     )
@@ -1675,7 +1718,7 @@ void main() {
     t_null.render = True
 
     geo_tr.inputConnectors[0].connect(in_r_trails)
-    geo_tr.par.material = "mat_trails"
+    geo_tr.par.material.expr = "'mat_trails_dome' if (op('render_main').par.rendermode.eval() in ('fisheye180', 'dualparaboloid', 'cubemap', 'cubemapods') or parent.GnmStudio.par.Rendermode.eval() != 'render2d') else 'mat_trails'"
     geo_tr.par.render.expr = "parent.GnmStudio.par.Enableparticles or parent.GnmStudio.par.Viewmode == 'particles'"
 
     # Camera 1: fixed studio bust camera
@@ -1725,6 +1768,7 @@ void main() {
     ren = stg.create("renderTOP", "render_main")
     _set_pos(ren, 820, 120)
     ren.par.camera.expr = "'cam_overlay' if (parent.GnmStudio.par.Viewmode == 'overlay' or parent.GnmStudio.par.Posemode == 'free') else 'cam_main'"
+    ren.par.rendermode.expr = "parent.GnmStudio.par.Rendermode.eval()"
     ren.par.geometry = "geo_head geo_landmarks geo_particles geo_trails"
     ren.par.lights = "light_key light_rim env_studio"
     ren.par.resolutionw = 1280

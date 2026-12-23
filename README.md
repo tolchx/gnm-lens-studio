@@ -145,6 +145,7 @@ Select `/project1/GNM_POP_Studio` to control the entire system from 6 parameter 
 | **Overlay 3D Opacity** (`Overlayblend`) | Adjust 3D head opacity (`0..1`) over the RGB feed in `Overlay` mode to inspect alignment. |
 | **GLR 729 Tracking** (`Trackactive`) | Toggle real-time DirectML 729-landmark tracking on/off. |
 | **Fit Identity (24 PCA)** (`Fitidentity`) | Adapt the 24 GNM identity shape modes to match your facial proportions. |
+| **Tongue Tracking (5-Axis)** (`Enabletongue`) | Enable/disable the dedicated 5-axis GLR tongue sub-solver (`out/left/right/up/down`, zeroing all tongue channels when off without affecting `jaw_drop`). |
 | **Mirror Webcam** (`Mirror`) | Horizontal mirror for natural self-view tracking (also mirrors PiP and camera overlay). |
 | **Camera / Pose Mode** (`Posemode`) | `Fixed Bust (Anchored Shoulders)` *(default)*, `Fixed Camera (Centered Head)`, or `Free 6-DoF (AR Overlay)`. |
 | **Head Rotation Scale** (`Rotscale`) | Scales head pitch/yaw/roll amplitude (default `0.72`). |
@@ -159,6 +160,7 @@ Select `/project1/GNM_POP_Studio` to control the entire system from 6 parameter 
 | **Show 729 Landmarks POP** | Overlay the 729 tracked Google GLR landmarks as 3D cyan POP points glued to the mesh. |
 | **POP Sculpt Noise** (`Noiseamp`) | Live GPU `noisePOP` sculptural displacement directly on top of the tracked face. |
 | **Show Telemetry HUD / Webcam PiP** | Toggle top telemetry bar (`LOCKED`, valid landmark count, ms) and bottom-right mirrored webcam monitor. |
+| **Render Mode (Dome / 360)** (`Rendermode`) | Switch between `2D Perspective (Standard)`, `Fish-Eye 180 (Fulldome)`, `Dual Paraboloid (360)`, and `Cube Map (360)`. Automatically swaps all `lineMAT` materials (`mat_wire`, `mat_trails`, `mat_hair`) to dome-compatible `phongMAT` equivalents (`mat_wire_dome`, `mat_trails_dome`, `mat_hair_dome`) with zero warnings — whether changed here or directly on `Render_Stage/render_main`. |
 
 ### 3. `POP Particles` (`GNM_Particles_POP`)
 - **Emit Source**: `out_points` (`17,051` deformed vertices) or `out_mesh` (`sprinklePOP` surface distribution).
@@ -185,6 +187,7 @@ Disable `GLR 729 Tracking` to test GPU POP morphs without a camera using `Manual
 
 ## Implementation Notes
 
+- **Fulldome / 360° Compatibility:** TouchDesigner's `lineMAT` is incompatible with `Fish-Eye (180)` and `Dual Paraboloid` render modes. `Render_Stage` keeps `lineMAT` for crisp thick lines in 2D mode and automatically swaps `geo_head`, `geo_trails`, and `geo_hair` to `phongMAT` (`mat_*_dome`) whenever a dome/360 mode is selected (from `POP Visuals → Render Mode` or directly on `render_main`). For Fulldome projection, set `render_main` to a square resolution (e.g. `1024×1024` or `2048×2048`).
 - **GLR Input Scale:** `Assets/GLR.onnx` expects `float32` RGB values in **`[0.0, 255.0]`** (matching SnapML's `scale=1.0` on 8-bit textures after `Conversion/onnx_export.py` removes the TFLite uint8 cast). Feeding `[0.0, 1.0]` drops landmark confidence to zero.
 - **Privacy:** All face detection, landmark inference, and shape fitting run 100% locally in memory. No images, landmarks, or face profiles are recorded or transmitted.
 - **Original Lens Studio Project:** To open the original Lens Studio project (`GNM Adaptive.esproj`) or rebuild the source assets with `Conversion/rebuild.py`, see [docs/BUILD.md](docs/BUILD.md).

@@ -1,5 +1,5 @@
 """
-Build / add GNM_Hair_POP (14,400-strand real-time GPU POP hair physics + Kajiya-Kay shading)
+Build / add GNM_Hair_POP (3,600-strand real-time GPU POP hair physics + Kajiya-Kay shading)
 directly into /project1/GNM_POP_Studio without disturbing the live webcam!
 """
 
@@ -94,7 +94,7 @@ def install_gnm_hair():
     in_mesh = hair.create("inPOP", "in_mesh")
     _set_pos(in_mesh, 0, 140)
 
-    # Load 128x128 rgba32float root tables (cooks once, zero per-frame CPU!)
+    # Load 64x64 rgba32float root tables (cooks once, zero per-frame CPU!)
     st_ra = hair.create("scriptTOP", "script_roots_a")
     _set_pos(st_ra, 0, -40)
     cb_ra = op(st_ra.par.callbacks.eval())
@@ -153,7 +153,7 @@ def onCook(scriptOp):
 """
     sc_col.cook(force=True)
 
-    # Procedural POP hair strands: 14,400 linestrips x 12 vertices = 172,800 GPU points!
+    # Procedural POP hair strands: 3,600 linestrips x 12 vertices = 43,200 GPU points!
     grid = hair.create("gridPOP", "grid_strands")
     _set_pos(grid, 200, 260)
     grid.par.rows = NUM_STRANDS
@@ -670,6 +670,21 @@ def onPulse(par):
     mat_h.par.depthtest = True
     mat_h.par.depthwriting = True
 
+    # Dome-compatible Phong hair MAT (auto-selected when render_main uses Fish-Eye 180 / Dual Paraboloid!)
+    mat_h_dome = stg.op("mat_hair_dome")
+    if mat_h_dome is not None:
+        mat_h_dome.destroy()
+    mat_h_dome = stg.create("phongMAT", "mat_hair_dome")
+    _set_pos(mat_h_dome, 340, -680)
+    mat_h_dome.par.applypointcolor = True
+    mat_h_dome.par.ambdiff = True
+    mat_h_dome.par.diffr = 1.0
+    mat_h_dome.par.diffg = 1.0
+    mat_h_dome.par.diffb = 1.0
+    mat_h_dome.par.blending = False
+    mat_h_dome.par.depthtest = True
+    mat_h_dome.par.depthwriting = True
+
     geo_h = stg.op("geo_hair")
     if geo_h is not None:
         geo_h.destroy()
@@ -685,7 +700,7 @@ def onPulse(par):
     gh_null.display = True
     gh_null.render = True
     geo_h.inputConnectors[0].connect(in_r_hair)
-    geo_h.par.material = "mat_hair"
+    geo_h.par.material.expr = "'mat_hair_dome' if (op('render_main').par.rendermode.eval() in ('fisheye180', 'dualparaboloid', 'cubemap', 'cubemapods') or parent.GnmStudio.par.Rendermode.eval() != 'render2d') else 'mat_hair'"
     geo_h.par.render.expr = "parent.GnmStudio.par.Enablehair"
 
     ren = stg.op("render_main")

@@ -41,6 +41,9 @@ TouchDesigner/gnm_assets/gnm_morphs.npy
 TouchDesigner/gnm_assets/gnm_morphs.tif
 TouchDesigner/gnm_assets/gnm_meta.tif
 TouchDesigner/gnm_assets/gnm_base.obj
+TouchDesigner/gnm_assets/gnm_hair_roots_a.npy
+TouchDesigner/gnm_assets/gnm_hair_roots_b.npy
+TouchDesigner/gnm_assets/gnm_hair_manifest.json
 TouchDesigner/Backup/
 TouchDesigner/.tdmcp/
 TouchDesigner/.agents/

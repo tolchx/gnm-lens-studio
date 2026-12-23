@@ -447,6 +447,7 @@ class GNMTracker:
         pose_mode: str = "bust",
         rot_scale: float = 0.72,
         sync_mode: str = "synced",
+        enable_tongue: bool = True,
         manual_jaw: float = 0.0,
         manual_smile: float = 0.0,
         manual_blink: float = 0.0,
@@ -471,6 +472,7 @@ class GNMTracker:
                 bool(mirror),
                 float(rot_scale),
                 pose_mode,
+                bool(enable_tongue),
             )
             if sync_mode == "synced":
                 # Frame-locked: solve right now (~5.5 ms on RTX 4090) -> ZERO temporal RGB<->3D desync!
@@ -545,6 +547,8 @@ class GNMTracker:
 
         # Tiny deadzone suppresses micro-jitter on closed neutral mouth/eyes without dulling real motion
         f_expr = np.where(f_expr < 0.015, np.float32(0.0), f_expr)
+        if not enable_tongue:
+            f_expr[self._tongue_all_pos] = np.float32(0.0)
 
         self.id_weights = f_id
         self.expr_weights = f_expr
@@ -681,6 +685,7 @@ class GNMTracker:
         mirror: bool = True,
         rot_scale: float = 0.72,
         pose_mode: str = "free",
+        enable_tongue: bool = True,
     ) -> None:
         rgb = np.ascontiguousarray(
             td_rgba_bottomup[::-1, ::-1, :3] if mirror else td_rgba_bottomup[::-1, :, :3],
@@ -964,10 +969,10 @@ class GNMTracker:
             # -----------------------------------------------------------------
             jaw_now = float(sol_ex[self._jaw_pos])
             tip_dy_cm = (float(py[393]) - float(py[233])) / max(1.0, px_per_cm) if (sd[393] < 0.032 and sd[233] < 0.032) else -1.0
-            # Gate 1: mouth must actually be open (eliminates rest & slight-parting leaks!)
-            t_gate = float(np.clip((lip_gap_cm - 0.72) / 0.90, 0.0, 1.0))
+            # Gate 1: mouth must actually be open (and user Enabletongue toggle must be ON!)
+            t_gate = float(np.clip((lip_gap_cm - 0.72) / 0.90, 0.0, 1.0)) if enable_tongue else 0.0
             t_gate = t_gate * t_gate * (3.0 - 2.0 * t_gate)
-            if jaw_now < 0.16:
+            if (not enable_tongue) or jaw_now < 0.16:
                 t_gate = 0.0
             if t_gate > 0.02:
                 ti = self._tongue_lm_idx
