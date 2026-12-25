@@ -1,58 +1,85 @@
-# GNM v4 OpenXR + GLR 729 Landmarks — TouchDesigner 2025 Native POPs
+# GNM TouchDesigner Studio — Google GNM v4 Head + Body Native GPU POPs
 
 ![GNM v4 OpenXR running natively on GPU POPs in TouchDesigner 2025: Cerulean + 729 Landmarks, Polygonal Shatter Hologram, and Neural Plexus Web](docs/td_preview.png)
 
-Real-time **Google GNM v4 OpenXR** parametric 3D head tracking, GPU morph deformation, face-emitted particles, and sculptural mesh FX running **100% natively inside TouchDesigner 2025+** using **POPs (GPU Point Operators)** and **ONNX Runtime DirectML** — no external servers, no OSC/Spout bridges, no SnapML or NVIDIA AR SDK required.
+Real-time **Google GNM v4 Head (OpenXR 729-LM)** and **Google GNM v4 Body (37,105 verts / 88-Joint Swing-Twist Rig)** running **100% natively inside TouchDesigner 2025+** using **GPU POPs (Point Operators)** and **ONNX Runtime DirectML** — no external servers, no OSC/Spout bridges, no SnapML or NVIDIA AR SDK required.
 
-Adapted from [boona13/GNM-Lens-Studio](https://github.com/boona13/GNM-Lens-Studio) to take full advantage of TouchDesigner 2025's GPU POP compute architecture. The original Lens Studio project (`GNM Adaptive.esproj`, `Assets/`, `Conversion/`) remains intact in this repository.
+> **Tutorials on tolchx.com:**
+> - **Part 1 — GNM Head + 729-LM + RTX Hair + Particles + Mesh FX:** [tolchx.com/blog/gnm-lens-studio-touchdesigner-pops](https://tolchx.com/blog/gnm-lens-studio-touchdesigner-pops)
+> - **Part 2 (v2) — GNM Body v4 + 88-Joint GPU POP LBS + BlazePose DirectML + 2-Bone Pole-Plane IK:** [tolchx.com/blog/gnm-body-v4-touchdesigner-pops-v2](https://tolchx.com/blog/gnm-body-v4-touchdesigner-pops-v2)
 
----
-
-## Highlights
-
-- **100% In-Process 60 FPS GPU Pipeline:** Runs `Assets/GLR.onnx` (**Google GLR Head Small v4**, 729 facial landmarks) via `onnxruntime-directml` with **frame-locked `0-lag` sync mode** (`~2.8 ms` DirectML inference + `~3.4–6.2 ms` solver on RTX 4090) or **async 60 FPS worker mode** with a vectorized One-Euro Filter — zero CUDA DLL conflicts.
-- **Zero-SDK Face Acquisition:** Uses OpenCV's lightweight **YuNet ONNX** (`230 KB`) to acquire full-frame faces at any distance on frame 1, then hands off to a smooth self-tracking crop driven directly by the 729 GLR landmarks.
-- **Joint 6-DoF + 24 Identity + All 68 OpenXR Expressions Solver:** Single float32 BLAS Gauss-Newton solver simultaneously optimizes **24 GNM PCA identity modes**, **all 68 OpenXR facial, gaze & tongue expressions** (jaw drop/sideways/thrust, smile/frown, brows, eyelid blink/squint/open, lip pucker/funnel/suck/pressor/tightener, cheek puff/suck, chin raiser, dimpler, nose wrinkler, gaze eyelid follow, plus **5-axis tongue tracking**: `tongue_out/left/right/up/down`), and **exact 6-DoF camera-space pose `(dt, dr)`** with `rig.js.txt` role weights, Huber robust loss, geometric eyelid aperture refinement, and residual `closeSeam()` lip sealing.
-- **Sub-Pixel RGB ↔ 3D Overlay (`cam_overlay`):** Uses exact pinhole projection (`viewanglemethod = 'horzfov'`, `hfov = 2 * atan(w / (2 * focal))`) and a single unified `fit_master` (`1280×720`, `fitbest`) shared by both tracking and RGB overlay — eliminating aspect-ratio cropping mismatches and temporal drift (**`0.93–1.32 px`** median error across all 729 landmarks).
-- **GPU POP Morph Bank (`glslPOP`) + Crisp Cerulean Iris/Pupil Shader:** All **93 float32 morph targets** across `17,051` vertices / `33,836` triangles are evaluated inside a single `glslPOP` compute shader + `normalPOP`, rendered with procedural sclera, slate-blue iris, pupil, catchlight, teeth, gums, and tongue.
-- **Realistic 14,400-Strand GPU POP Hair with RTX Raytraced Real-Mesh Collision (`GNM_Hair_POP`):** `14,400` strands × `12` segments (`172,800` GPU vertices) attached via barycentric scalp coordinates, simulated with an 8-pass `feedbackPOP` + `glslPOP` Verlet & Red-Black constraint solver + `linesmoothPOP` spline smoothing, **native TD 2025 hardware raytraced collision (`colpop` / `rayQueryEXT`) directly against the live 33,836-triangle GNM head mesh** (`~0.87 ms` GPU), Kajiya-Kay dual-lobe anisotropic hair shading, 8x MSAA Alpha-to-Coverage depth occlusion, 5 style presets, and 6 color palettes.
-- **Fixed-Camera Studio Bust Kinematics:** By default (`Fixed Bust — Anchored Shoulders`), shoulders and torso remain rock-solid in front of a fixed studio camera while the head rotates anatomically around the GNM neck joint (`headW = 1.0 - neck_weight`) with optical-ray pitch/yaw compensation and one-click neutral pose calibration.
-- **Live Face-Emitted POP Particles & Trails (`GNM_Particles_POP`):** `particlePOP` + `forceradialPOP` + `noisePOP` + `trailPOP` (`PartId`-matched continuous line strips) launched along live face normals `N` and dynamically amplified by jaw opening & smiles.
-- **5 Sculptural GPU POP Mesh FX (`GNM_Mesh_FX_POP`):** Polygonal Shatter (`facetPOP`), Crystalline Spikes (`extrudePOP`), Neural Plexus Web (`proximityPOP`), 3D Prism Armor Mask (`copyPOP`), and Liquid Twist & Wave (`twistPOP`), paired with Cerulean GLSL, Liquid Chrome PBR, and Iridescent Thin-Film Hologram shaders.
+Adapted from [boona13/GNM-Lens-Studio](https://github.com/boona13/GNM-Lens-Studio) and extended with Google's official [GNM Body v4](https://google.github.io/GNM/body/index.html) (`gnm_body.npz`, Apache 2.0) to take full advantage of TouchDesigner 2025's GPU POP compute architecture. The original Lens Studio project (`GNM Adaptive.esproj`, `Assets/`, `Conversion/`) remains intact in this repository.
 
 ---
 
-## Synthetic Calibration & Validation (Zero Webcam Required)
+## What's New in v2 — Google GNM Body v4 (`GNM_Body_Studio`)
 
-All validation images and demo media in this repository use **100% synthetic calibration faces** (`TouchDesigner/test_media/`) — no personal webcam photos are stored or published.
+![Synchronized TouchDesigner GNM Body v4 verification on 3/4 T-Pose, Running Stride, and Deep 3/4 Squat at 3.9–4.8 ms DirectML tracking](docs/td_body_poses_verification.jpg)
+
+> **Transparency on Body Tracking:** Google's `google/gnm-v4` release currently ships **GNM Body** (`gnm_body.npz`, Apache 2.0) as a purely linear, differentiable **3D parametric body shape & 88-joint rig model** without an official Google body landmark detector. To deliver **live full-body tracking** (webcam, video, or image) out of the box in TouchDesigner, `/project1/GNM_Body_Studio` pairs Google's exact `37,105`-vertex mesh and `88`-joint procedural swing-twist rig with **MediaPipe BlazePose Full ONNX** (Apache 2.0) running locally on GPU via `onnxruntime-directml` (`DmlExecutionProvider`).
+
+### GNM Body Highlights
+- **Dedicated Modular Container (`/project1/GNM_Body_Studio`):** Fully separated from `/project1/GNM_POP_Studio` (Head) with color-coded **`annotateCOMP`** network boxes across `/project1`, `GNM_POP_Studio`, and `GNM_Body_Studio`.
+- **100% GPU 5-Weight Linear Blend Skinning (`glslPOP`):** Evaluates all **`37,105` vertices / `74,000` triangles** in a single `glslPOP` compute shader (`glsl_body_lbs` + `normalPOP`) using lossless `rgba32float` `scriptTOP` skinning tables (`max_nnz = 5`, `sum_err = 0.000000`) driven by an `88 × 3 RGBA32F` affine skinning matrix texture.
+- **Exact Google 88-Joint Swing-Twist Rig (`0.52 ms` FK):** Implements `gnm_xnp.py` & `gnm_deformation_rig.py` (`64` bone-aligned control joints + `24` procedural limb twist helpers preventing LBS candy-wrapper collapse), full `352`-dim decoupled identity (`61` skeletal scale modes via `skeletal_pca_mapping` + `100` body + `100` face + `80` teeth + `8` hand + `3` eyes), and `383`-dim GNM Head-compatible expressions with optional live head coupling from `GNM_POP_Studio/GLR_Tracker`.
+- **Biomechanical 2-Bone Pole-Plane IK & Motion Coherence (`2.09 ms` CPU):**
+  - **Temporal Landmark-Derived ROI + Scene-Cut Auto-Reset:** Tracks directly from smoothed 2D landmarks once locked (`score >= 0.65`), cutting detector jitter and halving GPU latency.
+  - **Monocular Pitch/Z Calibration + 2D-XY Fusion:** Corrects BlazePose's systematic `-5.5°` shin/torso pitch bias (`z_scale = 0.90`) and blends sharp 2D screen bone vectors on non-foreshortened limbs.
+  - **True 1-DoF Anatomical Knees (`0°..148°`) & Plane-Aligned Elbows:** Aligns femur and humerus axial roll to the `(proximal × distal)` bending plane using Google's exact `bone_orientations[:, :, 1]` hinge axes, with natural clavicle elevation (~22%) on raised arms, visibility-weighted anti-occlusion gating, and ground-leveled stance feet (`Groundplant` at `y = 0`).
+  - **Per-Joint Quaternion One-Euro Filter (`NLERP`):** Velocity-adaptive cutoff in unit quaternion space (shortest hemisphere) — zero idle tremor and near-zero phase lag during fast waves, sprints, and kicks.
+- **Fulldome & 360° Projection Ready (`Rendermode`):** Both `GNM_POP_Studio` and `GNM_Body_Studio` support `render2d`, `fisheye180`, `dualparaboloid`, and `cubemap` with automatic `lineMAT` → `phongMAT` dome fallbacks (**0 errors / 0 warnings** across all modes).
+
+### Synthetic Body Demos & Closed-Loop Benchmarks (Zero Webcam Required)
+
+All body test images, reels, and motion benchmarks live in **`TouchDesigner/test_media/`** using **100% synthetic studio avatars** (zero personal photos):
+
+| Asset (`TouchDesigner/test_media/`) | Contents | Use |
+| :--- | :--- | :--- |
+| `body_01_apose.jpg` .. `body_07_squat_side.jpg` | 7 synthetic studio shots: Frontal A-Pose, Asymmetric Wave, 3/4 T-Pose, Frontal Star V, Dance Reach, 3/4 Running Stride, Deep 3/4 Side Squat | Single-frame multi-angle verification |
+| `body_synthetic_shots_demo.mp4` (`14.0 s`, 420f, 30 fps) | Animated H.264 showcase reel cycling all 7 synthetic studio shots with subtle camera motion & crossfades | Default live playback demo in `GNM_Body_Studio` |
+| `motion_01_simple.mp4` + `_gt.npz` (`6.0 s`, 180f) | Continuous synthetic simple motions (Arm Raises, Alternating Waves, Deep 3/4 Squats, Torso Yaw Twists) with exact 64-joint GT | Closed-loop accuracy & smoothness benchmark |
+| `motion_02_complex.mp4` + `_gt.npz` (`8.0 s`, 240f) | Continuous synthetic complex motions (`±65°` Walk Yaw Sweep, High-Knee Sprint, Front Kick + Guard, Dance Reach + Lunge) with exact 64-joint GT | Complex occlusion & fast-motion stress test |
+
+![Side-by-side synthetic body shots 1–4: Frontal A-Pose, 3/4 T-Pose, Star V, and Dance Reach](docs/td_body_shots_1_4.jpg)
+
+![Closed-loop benchmark on motion_01_simple.mp4: Ground-Truth synthetic video vs upgraded BlazePose DirectML + 2-Bone Pole-Plane IK + Quaternion One-Euro](docs/td_body_motion_simple.jpg)
+
+![Closed-loop benchmark on motion_02_complex.mp4: Walk Yaw Sweep, High-Knee Sprint, Front Kick, and Dance Reach + Lunge](docs/td_body_motion_complex.jpg)
+
+#### Quantitative Benchmark Results (420 Continuous Video Frames + 7 Studio Poses)
+
+| Metric | Baseline (Shortest-Arc + EMA) | Upgraded (2-Bone Pole-Plane IK + 1-Euro Quat + ROI) | Improvement |
+| :--- | :---: | :---: | :---: |
+| **`motion_01_simple` (180f) — 3D Mean / P95 Error** | `12.82°` / `18.3°` | **`11.73°` / `15.2°`** | **`-1.09°` / `-3.1°`** |
+| **`motion_01_simple` — 2D XY / Torso / Shins (L, R)** | `4.45°` / `5.3°` / `15.6°, 13.8°` | **`4.07°` / `3.3°` / `10.5°, 8.8°`** | **`-35%` shin error** |
+| **`Alternating Waves` — Peak Max Error** | `27.9°` | **`22.4°`** | **`-5.5°` peak drop** |
+| **`motion_02_complex` (240f) — 3D Mean / P95 Error** | `15.34°` / `24.0°` | **`15.07°` / `22.5°`** | **`-1.5°` P95** |
+| **Detection Rate (Simple + Complex)** | `420 / 420` | **`420 / 420 (100.0%)`** | Zero dropped frames |
+| **CPU Retarget + 88-Joint Swing-Twist FK** | `8.56 ms` | **`2.61 ms`** (`2.09` + `0.52 ms`) | **`3.3×` faster** |
+| **Pose 6 (`body_07_squat_side`) — Hip Yaw & Knee Symmetry** | `-20.9°` (under-turned) | **`-37.8°` vs `-37.3°` (`0.5°` err) · Knees `105.5° / 106.2°`** | Exact 3/4 side squat |
+
+---
+
+## GNM Head Highlights (`/project1/GNM_POP_Studio`)
+
+- **100% In-Process 60 FPS GPU Pipeline:** Runs `Assets/GLR.onnx` (**Google GLR Head Small v4**, 729 facial landmarks) via `onnxruntime-directml` with **frame-locked `0-lag` sync mode** (`~2.8 ms` DirectML inference + `~3.4–6.2 ms` solver) or **async 60 FPS worker mode** with a vectorized One-Euro Filter — zero CUDA DLL conflicts.
+- **Zero-SDK Face Acquisition:** Uses OpenCV's lightweight **YuNet ONNX** (`230 KB`) on frame 1, then hands off to a smooth self-tracking crop driven directly by the 729 GLR landmarks.
+- **Joint 6-DoF + 24 Identity + All 68 OpenXR Expressions Solver:** Single float32 BLAS Gauss-Newton solver simultaneously optimizes **24 GNM PCA identity modes**, **all 68 OpenXR expressions** (including binocular dark-iris gaze tracking `< 0.2 ms` and **signed-axis 5-DoF tongue tracking** with double-gated rest suppression, lip anti-clipping, and a live `Enabletongue` toggle), and exact **6-DoF camera pose** (**`0.90–1.26 px`** median alignment error).
+- **GPU POP Morph Bank (`glslPOP`) + Iris/Pupil Shader:** All **93 float32 morph targets** across `17,051` vertices / `33,836` triangles evaluated inside a single `glslPOP` compute shader + `normalPOP`.
+- **Realistic 14,400-Strand GPU POP Hair with RTX Raytraced Real-Mesh Collision (`GNM_Hair_POP`):** `14,400` strands × `12` segments (`172,800` GPU vertices), 8-pass Verlet & Red-Black solver, hardware raytraced `colpop` / `rayQueryEXT` collision against the live 33,836-triangle GNM head mesh (`~0.87 ms` GPU), Kajiya-Kay shading, 5 style presets, and 6 color palettes.
+- **Live Face-Emitted POP Particles (`GNM_Particles_POP`) & 5 Sculptural Mesh FX (`GNM_Mesh_FX_POP`):** Polygonal Shatter (`facetPOP`), Crystalline Spikes (`extrudePOP`), Neural Plexus Web (`proximityPOP`), 3D Prism Armor Mask (`copyPOP`), and Liquid Twist (`twistPOP`).
+
+### Synthetic Facial Validation (Zero Webcam Required)
 
 ![Synthetic RGB inputs, live TouchDesigner 0-lag overlay with 729 landmarks, and 100% 3D GNM Cerulean renders across 5 expressions](docs/td_synthetic_validation.jpg)
 
-### RGB ↔ 3D Alignment: Before (v1) vs After (v2.0 Joint 6-DoF + `cam_overlay`)
-
-- **Before vs After RGB ↔ 3D Alignment:**
-
 ![Before vs After RGB to 3D alignment comparison on Laugh and 3/4 Head Turn](docs/td_before_after_alignment.jpg)
-
-### Binocular Iris / Pupil Gaze Tracking (`< 0.2 ms`)
 
 ![Live TouchDesigner binocular iris and pupil gaze tracking across Center, Left, Right, Up, and Side Glance](docs/td_eye_gaze_tracking.jpg)
 
-Real-time dark-iris centroid tracking inside the live GLR eyelid aperture (`167/162/170/179` & `538/533/541/550`), driving both GPU eyeball UV shift (`uGaze`) in `glsl_gnm_deform` and the 8 OpenXR `eyes_look_*` eyelid-follow blendshapes (auto-freezing during blinks).
-
-### Anchored Shoulders in Overlay / Free Mode (Inverse GPU Counter-Rotation)
-
 ![Before vs After shoulder stabilization on a 27.5 degree synthetic head tilt](docs/td_shoulder_stabilization.jpg)
 
-When tilting or rotating the head in `overlay` / `free` mode, `glsl_gnm_deform` counter-rotates shoulder/torso vertices (`meta.r`) and neck landmarks around `uPivot` by `transpose(rotXYZ(uShCounter))` (= $R_{\text{head}}^{-1}$), keeping the shoulders level and anchored while the head stays pixel-locked to the face.
-
-### Signed-Axis 5-DoF Tongue Tracking & Lip Anti-Clipping
-
-- Separates the 66 GLR tongue landmarks into a dedicated signed-axis solve (`out`, `lat = L - R`, `vert = U - D`) so `tongue_left`/`tongue_right` never cancel each other (`cos = -0.89`) or pull `jaw_sideways` sideways.
-- Double-gated rest suppression (`lip_gap > 0.72 cm`, `jaw_drop > 0.16`, tip protrusion check) keeps the tongue strictly `0.000` at rest, smiling, or lightly parted.
-- Joint vector-length cap prevents over-stretching, and smooth $C^1$ parabolic clearance in `glsl_gnm_deform` keeps the tongue cleanly above and outside the lower lip crest without clipping.
-
-| Synthetic Test Image | BEFORE v1 (`med` / `lip` / `eye` / `brow`) | AFTER v2.0 (`med` / `lip` / `eye` / `brow`) | Improvement |
+| Synthetic Face Image | BEFORE v1 (`med` / `lip` / `eye` / `brow`) | AFTER v2.0 (`med` / `lip` / `eye` / `brow`) | Improvement |
 | :--- | :---: | :---: | :---: |
 | `01_neutral.jpg` | `14.04` / `6.26` / `18.69` / `21.81` px | **`0.90` / `0.44` / `0.67` / `0.54` px** | **15.6×** |
 | `02_laugh.jpg` | `14.20` / `5.68` / `18.29` / `22.56` px | **`1.15` / `2.98` / `0.70` / `0.77` px** | **12.3×** |
@@ -60,40 +87,30 @@ When tilting or rotating the head in `overlay` / `free` mode, `glsl_gnm_deform` 
 | `04_headturn.jpg` | `17.99` / `12.68` / `20.17` / `22.95` px | **`1.17` / `1.34` / `0.46` / `0.46` px** | **15.4×** |
 | `05_tongue.jpg` | `13.78` / `5.45` / `17.81` / `21.11` px | **`1.26` / `3.02` / `0.87` / `0.48` px** | **10.9×** |
 
-To test immediately without a webcam, set **`Video Source` → `Movie / Image`** and **`View Mode` → `Camera + GNM + Particles Overlay`**: `Mediafile` defaults to `TouchDesigner/test_media/test_faces_demo.mp4` (and the 5 individual portraits `01_neutral.jpg`..`05_tongue.jpg` are included right alongside it).
-
 ---
 
-## Architecture (`TouchDesigner/`)
+## Modular Architecture (`/project1` — Separated via `annotateCOMP`)
 
 ```
-VideoIn (videodeviceinTOP / moviefileinTOP)
-   │
-   ▼
-GLR_Tracker (GLRTrackerEXT — Python 3.11 + DirectML)
-   ├── YuNet ONNX (230 KB) ──► Adaptive 448×448 RGB [0..255] crop
-   ├── Google GLR v4 (Assets/GLR.onnx) ──► 729 2D landmarks + log-variance
-   ├── OpenCV solvePnP + 2-iter Gauss-Newton Cholesky Solver
-   └── Outputs:
-        ├── out_weights (93 float32 morph weights)
-        ├── out_pose    (tx/ty/tz, rx/ry/rz, neck_rx/ry/rz, expressions, telemetry)
-        └── out_lm729   (729 × [px, py, pz, conf] in 3D GNM space)
-   │
-   ├──► GNM_Assets (rgba32float scriptTOP banks: gnm_morphs.npy + gnm_meta.npy)
-   │         │
-   │         ▼
-   ├──► GNM_POP_Deformer (100% GPU POPs)
-   │     fileinPOP (gnm_base.ply, 17,051 pts / 33,836 tris)
-   │       └─► glslPOP (93 morphs + 2-joint anatomical neck-pivot skinning)
-   │             └─► normalPOP (GPU normals) ─► noisePOP ─► transformPOP
-   │                   ├──► out_mesh   ──► GNM_Mesh_FX_POP (Shatter / Crystal / Plexus / Voxels / Liquid)
-   │                   ├──► out_mesh   ──► GNM_Hair_POP (14.4k strands, 8-pass Verlet + RTX rayQueryEXT mesh collision)
-   │                   ├──► out_points ──► GNM_Particles_POP (particlePOP + forceradialPOP + trailPOP)
-   │                   └──► out_wire   ──► Topological Wireframe POP
-   │
-   ├──► GNM_Landmarks_POP (choptoPOP ──► 729 live 3D GLR landmarks as POP points)
-   │
-   └──► Render_Stage (Cerulean GLSL, Chrome PBR + HDR Env, Hologram GLSL, Line/Sprite MATs, HUD + PiP)
+/project1
+ ├── [AMBER]  TDMCP v1.2.0 (:13316/mcp) ──► Live AI control (Antigravity / Claude / Cursor / Hermes)
+ │
+ ├── [BLUE]   GNM_POP_Studio (Head · 17k verts / 93 morphs / 729-LM / 14.4k Hair / Particles / 5 FX)
+ │     ├── VideoIn ──► GLR_Tracker (YuNet + GLR.onnx DirectML + Joint GN Solver + Iris + 5-Axis Tongue)
+ │     ├── GNM_Assets (rgba32float scriptTOP banks)
+ │     ├── GNM_POP_Deformer (glslPOP 93 morphs + neck skinning + normalPOP)
+ │     ├── GNM_Landmarks_POP / GNM_Particles_POP / GNM_Mesh_FX_POP / GNM_Hair_POP (RTX rayQueryEXT)
+ │     └── Render_Stage (2D + Fisheye 180 / Dual Paraboloid / Cubemap) ──► /project1/null_gnm_preview
+ │
+ └── [TEAL]   GNM_Body_Studio (Full Body · 37.1k verts / 88-Joint Swing-Twist / BlazePose DirectML)
+       ├── Body_VideoIn (moviefileinTOP / videodeviceinTOP -> 1280x720 fit)
+       ├── Body_Assets (lossless rgba32float scriptTOP: skin_j, skin_w, meta)
+       ├── Body_Tracker (GNMBodyEngine + BlazePose Full DML + 2-Bone Pole-Plane IK + Quat 1-Euro)
+       │     ├── out_bind (256x145 rgba32float dirty-cached identity+expression bind mesh)
+       │     └── out_skinmats (88x3 rgba32float live swing-twist affine matrices)
+       ├── Body_POP_Deformer (fileinPOP 37.1k -> attributePOP -> glslPOP 5-weight LBS -> normalPOP)
+       ├── Body_Rig_POP (live 64-joint 3D skeleton overlay POP)
+       └── Body_Render_Stage (Cerulean / Clay / Chrome / Wire / Points / Overlay + Dome/360) ──► /project1/null_body_preview
 ```
 
 ---
@@ -107,95 +124,60 @@ GLR_Tracker (GLRTrackerEXT — Python 3.11 + DirectML)
 
 ### 1. Clone the repository
 ```powershell
-git clone https://github.com/tolchx/gnm-lens-studio.git
-cd gnm-lens-studio
+git clone https://github.com/tolchx/gnm-touchdesigner-studio.git
+cd gnm-touchdesigner-studio
 ```
 
-### 2. Run the one-step TouchDesigner setup
+### 2. Run the one-step TouchDesigner setup (Head + Hair + Body)
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\TouchDesigner\setup_td.ps1
 ```
-This script:
+This script automatically:
 1. Installs `onnxruntime-directml` cleanly into `TouchDesigner/py311_deps` (isolated for TD's Python 3.11 — zero conflicts with TouchDesigner's bundled CUDA DLLs).
-2. Ensures `TouchDesigner/gnm_assets/yunet.onnx` (`230 KB`) is present.
-3. Runs [TouchDesigner/build_gnm_assets.py](TouchDesigner/build_gnm_assets.py) against the included `Conversion/weights/gnm-v4/v4_0/gnm_openxr_head.npz` and `glr_head_small/metadata.json` to generate `gnm_morphs.npy` (`1024 × 1581` float32), `gnm_meta.npy`, `gnm_base.ply`, `gnm_solver_data.npz`, and `gnm_manifest.json`.
+2. Downloads `yunet.onnx` (`230 KB`) and generates the GPU POP Head morph bank + 14,400-strand Hair tables.
+3. Downloads **Google GNM Body v4** (`gnm_body.npz`, Apache 2.0) and **MediaPipe BlazePose Full ONNX** (`pose_detection.onnx`, `pose_landmarks_detector_full.onnx`, `anchors.csv`, Apache 2.0) into `TouchDesigner/gnm_body_weights/`.
+4. Runs [TouchDesigner/build_gnm_body_assets.py](TouchDesigner/build_gnm_body_assets.py) to generate `gnm_body_base.ply` (`37,105` verts / `74,000` tris) and lossless float32 skinning/meta textures in `TouchDesigner/gnm_body_assets/`.
 
-### 3. Open the Ready-to-Run `.toe` (with embedded TDMCP v1.2.0) — OR build from scratch
-- **Fastest (recommended):** Open **`TouchDesigner/GNM_POP_Studio_v1.2.toe`** directly in **TouchDesigner 2025+**. It includes `/project1/GNM_POP_Studio`, `GNM_Hair_POP`, binocular iris tracking, shoulder counter-rotation, gated 5-axis tongue tracking with lip anti-clipping, synthetic test media (`test_media/test_faces_demo.mp4`), and **TDMCP `v1.2.0`** pre-installed (all paths relative via `project.folder`).
-- **Or build programmatically** from the Textport (`Alt + T`):
+### 3. Open the Ready-to-Run `.toe` — OR build programmatically
+- **Fastest (recommended):** Open **`TouchDesigner/GNM_POP_Studio_v1.7.toe`** directly in **TouchDesigner 2025+**. Both `/project1/GNM_POP_Studio` (Head) and `/project1/GNM_Body_Studio` (Body) start running immediately on synthetic demo media with **TDMCP `v1.2.0`** pre-installed and all paths portable via `project.folder`.
+- **Or rebuild modules from Textport (`Alt + T`):**
 ```python
 exec(open(r"<path-to-repo>\TouchDesigner\build_td_network.py", encoding="utf-8").read())
-# Optional: add 14,400-strand GPU POP hair with RTX real-mesh collision
 exec(open(r"<path-to-repo>\TouchDesigner\build_hair_pop.py", encoding="utf-8").read())
+
+import sys; sys.path.insert(0, r"<path-to-repo>\TouchDesigner")
+import build_body_pop; build_body_pop.build_gnm_body_studio()
 ```
-This builds the entire modular network inside **`/project1/GNM_POP_Studio`**, connects a preview null at **`/project1/null_gnm_preview`**, initializes DirectML GPU inference, and starts both the GPU POP hair and particle simulations immediately.
 
 ---
 
-## Custom Parameter Reference (`/project1/GNM_POP_Studio`)
+## Custom Parameter Reference
 
-Select `/project1/GNM_POP_Studio` to control the entire system from 6 parameter pages:
+### `/project1/GNM_Body_Studio` (5 Pages)
+1. **`Body Controls`**: `Enablebody`, `Tracksource` (`BlazePose Full DirectML` / `Manual / Pose Presets` / `External CHOP / OSC`), `Videosource` (`Movie / Synthetic Image` / `Webcam Live`), `Camdevice`, `Mediafile` (defaults to `test_media/body_synthetic_shots_demo.mp4`), `Mirror`, `Smoothing` (Quaternion One-Euro Filter), `Trackstride`, `Groundplant` (`y = 0`), `Showrig` (64-joint 3D skeleton POP), `Showmesh`, `Viewmode` (`cerulean`, `clay`, `chrome`, `wireframe`, `points`, `overlay`), `Rendermode` (`render2d`, `fisheye180`, `dualparaboloid`, `cubemap`), `Overlayblend`, `Orbitcam`, `Camdist`, `Camheight`, `Resetpose`.
+2. **`Skeleton Scale` (61 `skel_*` modes)**: `Heightscale`, `Torsoheight`, `Armlength`, `Leglength`, `Shoulderwidth`, `Headscale`, `Handscale`, `Footscale`, plus correlated `Skelpca0..5` via Google's `skeletal_pca_mapping` (`61×61`) and `Resetskeleton`.
+3. **`Identity Shape` (291 soft-tissue/part modes)**: `Bodyid0..5`, `Faceid0..3`, `Handid0..1`, `Teethid0`, `Eyesid0`, `Randomizebody` (full 352D correlated sampling), `Resetshape`.
+4. **`Body Pose` (64 control joints)**: `Posepreset` (`apose`, `tpose`, `wave`, `contrapposto`, `squat`), root `Roottx/y/z`, XYZ rotations for `Hips`, `Spine`, `Neck`, `Head`, `L/R Arm`, `L/R Hand`, `L/R Leg`, flexion for `L/R Elbow`, `L/R Knee`, `L/R Foot`, and `L/R Hand Fist Curl`.
+5. **`Expressions` (383-dim GNM Head compatible)**: `Coupleglrhead` (pulls live head rotation from `GNM_POP_Studio/GLR_Tracker`), `Exprgain`, `Jawexpr`, `Smileexpr`, `Blinkexpr`, `Tongueexpr`, `Pupilsize`, `Resetexpr`.
 
-### 1. `GNM Controls`
-| Parameter | Description |
-| :--- | :--- |
-| **Video Source** (`Source`) | Switch between live `Webcam` (`videodeviceinTOP`) and `Movie / Image` (`moviefileinTOP`). |
-| **Test Video / Image** (`Mediafile`) | File picker for offline testing with any `.mp4`/`.mov`/`.jpg`/`.png` (defaults to synthetic `test_faces_demo.mp4`). |
-| **RGB <-> 3D Sync Mode** (`Syncmode`) | `Frame-Locked (0-Lag Overlay)` *(default — exact same frame)* or `Async Worker (60 FPS Studio)`. |
-| **Overlay 3D Opacity** (`Overlayblend`) | Adjust 3D head opacity (`0..1`) over the RGB feed in `Overlay` mode to inspect alignment. |
-| **GLR 729 Tracking** (`Trackactive`) | Toggle real-time DirectML 729-landmark tracking on/off. |
-| **Fit Identity (24 PCA)** (`Fitidentity`) | Adapt the 24 GNM identity shape modes to match your facial proportions. |
-| **Tongue Tracking (5-Axis)** (`Enabletongue`) | Enable/disable the dedicated 5-axis GLR tongue sub-solver (`out/left/right/up/down`, zeroing all tongue channels when off without affecting `jaw_drop`). |
-| **Mirror Webcam** (`Mirror`) | Horizontal mirror for natural self-view tracking (also mirrors PiP and camera overlay). |
-| **Camera / Pose Mode** (`Posemode`) | `Fixed Bust (Anchored Shoulders)` *(default)*, `Fixed Camera (Centered Head)`, or `Free 6-DoF (AR Overlay)`. |
-| **Head Rotation Scale** (`Rotscale`) | Scales head pitch/yaw/roll amplitude (default `0.72`). |
-| **Zero / Center Pose** (`Calibratepose`) | Captures your current posture as neutral `(0°, 0°, 0°)` to eliminate webcam angle offset. |
-| **Expression Gain / Smoothing / Contour** | Tune expression strength, temporal damping, and silhouette contour allowance. |
-| **Track Every N Frames** (`Trackstride`) | Run GLR every frame (`1`) or stride (`2–4`) while POP rendering continues at 60 FPS. |
-
-### 2. `POP Visuals`
-| Parameter | Description |
-| :--- | :--- |
-| **View Mode** (`Viewmode`) | `Cerulean GNM`, `Reflective Chrome PBR`, `Pure Face Particles & Trails`, `Point Cloud (17k POP)`, `Topological Wireframe`, `729 GLR Landmarks`, or `Camera Overlay`. |
-| **Show 729 Landmarks POP** | Overlay the 729 tracked Google GLR landmarks as 3D cyan POP points glued to the mesh. |
-| **POP Sculpt Noise** (`Noiseamp`) | Live GPU `noisePOP` sculptural displacement directly on top of the tracked face. |
-| **Show Telemetry HUD / Webcam PiP** | Toggle top telemetry bar (`LOCKED`, valid landmark count, ms) and bottom-right mirrored webcam monitor. |
-| **Render Mode (Dome / 360)** (`Rendermode`) | Switch between `2D Perspective (Standard)`, `Fish-Eye 180 (Fulldome)`, `Dual Paraboloid (360)`, and `Cube Map (360)`. Automatically swaps all `lineMAT` materials (`mat_wire`, `mat_trails`, `mat_hair`) to dome-compatible `phongMAT` equivalents (`mat_wire_dome`, `mat_trails_dome`, `mat_hair_dome`) with zero warnings — whether changed here or directly on `Render_Stage/render_main`. |
-
-### 3. `POP Particles` (`GNM_Particles_POP`)
-- **Emit Source**: `out_points` (`17,051` deformed vertices) or `out_mesh` (`sprinklePOP` surface distribution).
-- **Physics & Style**: `Birth Rate`, `Particle Life`, `Face Normal Emit Vel`, `Vortex Swirl Force` (centered dynamically on the tracked head), `Radial Outward Force`, `Upward Buoyancy`, `Turbulence Amp`, `Trail Length`, `Trail Width`, `Expression Burst Gain`, and `Reset Particles & Trails`.
-
-### 4. `POP Mesh FX` (`GNM_Mesh_FX_POP`)
-Inactive branches are automatically bypassed on GPU so only the selected effect cooks:
-- **`Polygonal Shatter & Spin`** (`facetPOP unique` + `glslPOP`): splits all `33,836` triangles into independent rotating shards driven by a traveling wave + jaw/smile burst.
-- **`Crystalline Spikes`** (`glslPOP` + `extrudePOP` tapered + `normalPOP`): extrudes live face triangles into `135,344` faceted crystal prisms.
-- **`Neural Plexus Web`** (`sprinklePOP` + `proximityPOP`): dynamic GPU spatial-hash filament web spanning the live tracked face.
-- **`3D Prism Armor Mask`** (`sprinklePOP` + `boxPOP` + `copyPOP`): `2,200` 3D micro-prisms aligned to live surface normals `N`, pulsing with wave & expressions.
-- **`Liquid Twist & Wave`** (`twistPOP` + `glslPOP` + `normalPOP`): torsional liquid mercury warp across the live face.
-- **Surface Material** (`Fxshader`): `Auto`, `Iridescent Hologram (GLSL)`, `Liquid Chrome (PBR)`, `Cerulean Anatomical (GLSL)`, or `Electric Wireframe`.
-
-### 5. `POP Hair` (`GNM_Hair_POP`)
-- **Presets & Color**: `Hair Style Preset` (`Natural Medium`, `Long Flowing`, `Short Textured`, `Wavy Curly`, `Cyber Long`) and `Hair Color` (`Dark Espresso`, `Warm Chestnut`, `Platinum Blonde`, `Copper Auburn`, `Jet Black`, `Cyber Cyan`).
-- **Physics & Grooming**: `Hair Length`, `Gravity`, `Root Volume / Stiffness`, `Air Damping`, `Breeze / Wind`, `Wave & Curl`, `Part Offset (-L / +R)`, `Strand Width (px)`, and `Reset Hair Physics`.
-- Collides directly against the live deformed 33,836-triangle GNM head/face/ear/neck/shoulder mesh using TouchDesigner 2025's hardware raytraced `glslPOP` acceleration structure (`colpop` + `rayQueryEXT`).
-
-### 6. `Manual Test`
-Disable `GLR 729 Tracking` to test GPU POP morphs without a camera using `Manual Jaw Drop` (reveals teeth & tongue), `Manual Smile`, `Manual Blink`, and `Manual Identity Morph`.
+### `/project1/GNM_POP_Studio` (6 Pages)
+- **`GNM Controls`**: `Source`, `Mediafile` (`test_faces_demo.mp4`), `Syncmode` (`synced` / `async`), `Overlayblend`, `Trackactive`, `Fitidentity`, `Enabletongue` (live 5-axis tongue switch), `Mirror`, `Posemode`, `Rotscale`, `Calibratepose`, `Gain`, `Smoothing`, `Contour`, `Trackstride`, `Resetfit`.
+- **`POP Visuals`**: `Viewmode`, `Show 729 Landmarks POP`, `Noiseamp`, `HUD / PiP`, and **`Rendermode` (`render2d`, `fisheye180`, `dualparaboloid`, `cubemap`)** with automatic dome material fallbacks.
+- **`POP Particles`**, **`POP Mesh FX`**, **`POP Hair`**, and **`Manual Test`**: Full GPU particle trails, 5 sculptural Mesh FX, 14,400-strand RTX raytraced hair, and manual blendshape testing.
 
 ---
 
-## Implementation Notes
+## Implementation Notes & Privacy
 
-- **Fulldome / 360° Compatibility:** TouchDesigner's `lineMAT` is incompatible with `Fish-Eye (180)` and `Dual Paraboloid` render modes. `Render_Stage` keeps `lineMAT` for crisp thick lines in 2D mode and automatically swaps `geo_head`, `geo_trails`, and `geo_hair` to `phongMAT` (`mat_*_dome`) whenever a dome/360 mode is selected (from `POP Visuals → Render Mode` or directly on `render_main`). For Fulldome projection, set `render_main` to a square resolution (e.g. `1024×1024` or `2048×2048`).
-- **GLR Input Scale:** `Assets/GLR.onnx` expects `float32` RGB values in **`[0.0, 255.0]`** (matching SnapML's `scale=1.0` on 8-bit textures after `Conversion/onnx_export.py` removes the TFLite uint8 cast). Feeding `[0.0, 1.0]` drops landmark confidence to zero.
-- **Privacy:** All face detection, landmark inference, and shape fitting run 100% locally in memory. No images, landmarks, or face profiles are recorded or transmitted.
-- **Original Lens Studio Project:** To open the original Lens Studio project (`GNM Adaptive.esproj`) or rebuild the source assets with `Conversion/rebuild.py`, see [docs/BUILD.md](docs/BUILD.md).
+- **Fulldome / 360° Compatibility:** `lineMAT` is incompatible with `Fish-Eye (180)` and `Dual Paraboloid` render modes. Both `Render_Stage` and `Body_Render_Stage` automatically swap all `lineMAT` references to `phongMAT` dome equivalents with zero warnings.
+- **GLR Input Scale:** `Assets/GLR.onnx` expects `float32` RGB in `[0.0, 255.0]`, while BlazePose `pose_detection.onnx` expects `[-1.0, 1.0]` (`224×224`) and `pose_landmarks_detector_full.onnx` expects `[0.0, 1.0]` (`256×256`).
+- **Privacy:** All face and body inference runs 100% locally in memory. Zero personal webcam photos or personal file paths exist in this repository.
+- **Original Lens Studio Project:** See [docs/BUILD.md](docs/BUILD.md) for rebuilding Lens Studio source assets.
 
 ---
 
 ## Attribution
 
-- TouchDesigner 2025 POPs native adaptation, DirectML runtime, particle/trail simulation, and GPU POP mesh FX by **tolchx**.
+- TouchDesigner 2025+ native POPs architecture (Head + Body + RTX Hair + Particles + Mesh FX + DirectML IK runtime) by **tolchx** ([tolchx.com](https://tolchx.com)).
 - Original Lens Studio port (`GNM Adaptive`) by **Ibrahim Boona** ([boona13/GNM-Lens-Studio](https://github.com/boona13/GNM-Lens-Studio)).
-- Built with [Google GNM](https://github.com/google/GNM), [GNM v4](https://huggingface.co/google/gnm-v4), [GLR v4](https://huggingface.co/google/glr-v4), and [OpenCV Zoo YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet). See [LICENSE](LICENSE) and [NOTICE](NOTICE) for licensing and attribution details.
+- Built with [Google GNM & GNM Body v4](https://google.github.io/GNM/body/index.html) (`google/gnm-v4`, Apache 2.0), [Google GLR v4](https://huggingface.co/google/glr-v4), [MediaPipe BlazePose ONNX](https://huggingface.co/unity/inference-engine-blaze-pose) (Apache 2.0), and [OpenCV Zoo YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet). See [LICENSE](LICENSE) and [NOTICE](NOTICE).

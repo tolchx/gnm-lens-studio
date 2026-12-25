@@ -49,3 +49,9 @@ TouchDesigner/.tdmcp/
 TouchDesigner/.agents/
 TouchDesigner/.claude/
 TouchDesigner/_dbg_*
+
+# TouchDesigner GNM Body downloaded weights & generated GPU textures
+TouchDesigner/gnm_body_weights/
+TouchDesigner/gnm_body_assets/*.npy
+TouchDesigner/gnm_body_assets/*.tif
+TouchDesigner/gnm_body_assets/*.ply
